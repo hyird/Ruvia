@@ -576,12 +576,18 @@ void http_vary_spec::update(std::string_view field_value) {
         // Probe borrowed text before owning it: repeated Vary names need no
         // temporary lowercase allocation.
         const auto it = std::ranges::lower_bound(field_names_, token, [](std::string_view left, std::string_view right) noexcept {
-            return std::lexicographical_compare(left.begin(), left.end(), right.begin(), right.end(), [](unsigned char first, unsigned char second) noexcept {
-                return http_ascii_to_lower(first) < http_ascii_to_lower(second);
-            });
+            return std::ranges::lexicographical_compare(left, right, {}, http_ascii_to_lower, http_ascii_to_lower);
         });
         if (it == field_names_.end() || !http_ascii_equals_ignore_case(*it, token)) {
-            field_names_.insert(it, http_ascii_lowercase(token));
+            try {
+                field_names_.insert(it, http_ascii_lowercase(token));
+            } catch (...) {
+                // Earlier members may already be committed. A partial Vary
+                // must not select a stored response, even after unwinding.
+                wildcard_ = true;
+                field_names_.clear();
+                throw;
+            }
         }
         return true;
     });

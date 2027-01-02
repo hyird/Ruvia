@@ -741,6 +741,10 @@ inline constexpr bool contains_dynamic_json = contains_model_property<model_prop
 template <typename value_type, typename arg_type>
 inline constexpr bool adopts_model_argument = std::same_as<value_type, arg_type>;
 
+template <typename inner_type, typename arg_type>
+inline constexpr bool adopts_model_argument<std::optional<inner_type>, arg_type> =
+    std::same_as<std::optional<inner_type>, arg_type> || adopts_model_argument<inner_type, arg_type>;
+
 template <typename collection_type>
 inline constexpr std::size_t model_collection_item_bytes = [] {
     using item_type = typename collection_type::value_type;
@@ -839,6 +843,14 @@ template <typename value_type, typename container_type, typename source_type>
         }
     }
     return {source};
+}
+
+// Constructing an optional in place can transfer the same tree as passing
+// its contained value directly. Check ownership before either conversion.
+template <typename value_type, typename container_type, typename source_type>
+    requires(is_optional_v<value_type> && adopts_model_argument<typename value_type::value_type, source_type> && !std::is_scalar_v<source_type>)
+[[nodiscard]] auto prepare_model_element(container_type& container, std::in_place_t, source_type&& source) {
+    return prepare_model_element<value_type>(container, std::move(source));
 }
 
 template <typename value_type, typename container_type, typename... args_type>

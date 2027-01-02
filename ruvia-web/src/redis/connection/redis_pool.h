@@ -142,7 +142,7 @@ private:
         std::size_t index_;
         redis_value value_;
     };
-    task<transaction_reply> execute_transaction(std::size_t slot, redis_batch_wire& commands, const operation_deadline& deadline);
+    task<transaction_reply> execute_transaction(std::size_t slot, redis_batch_wire& commands, const operation_deadline& deadline, const stop_token& stop);
     task<void> execute_exclusive_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, std::optional<timeout_duration> reply_timeout, stop_token stop_token_value);
     task<void> execute_shared_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, stop_token stop_token_value, retained_io_token retained_io);
 

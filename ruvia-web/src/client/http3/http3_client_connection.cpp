@@ -243,11 +243,17 @@ task<void> http3_client_connection::session::run_stream_exchange(http3_client_st
     if (!response.flags_.head_ready_) {
         item.read_progress();
     }
-    if (auto* output = response.output()) {
-        co_await run_multiplexed_client_upload(item, changed_);
-        if (const auto* upload = response.upload(); upload && upload->abandoned_ && !output->ended_ && item.id_.has_value()) {
+    const auto* upload = response.upload();
+    const auto retire_upload = [this, &item, upload] {
+        if (upload->output_.stopped_ && !upload->output_.ended_ && !item.stop_sending_error_ && !item.failed() && !item.retry_) {
             quic_->reset_send_stream(*item.id_, http3_error_code::no_error);
             writer_.notify();
+        }
+    };
+    if (auto* output = response.output()) {
+        co_await run_multiplexed_client_upload(item, changed_);
+        if (upload && upload->abandoned_) {
+            retire_upload();
         }
         if (response.tunnel_receive_ended() && (output->ended_ || output->stopped_)) {
             item.done_ = true;
@@ -258,6 +264,12 @@ task<void> http3_client_connection::session::run_stream_exchange(http3_client_st
         co_await item.signal_.wait();
     }
     check(item);
+    // A final response can stop the producer without STOP_SENDING. Unlike
+    // explicit abandonment, wait for the full response before resetting the
+    // unfinished request half so the peer can finish its response body.
+    if (upload && !upload->abandoned_) {
+        retire_upload();
+    }
 }
 
 task<client_attempt_result> http3_client_connection::execute(client_request_execution& execution, std::string_view alt_used) {

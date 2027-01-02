@@ -1653,6 +1653,20 @@ TEST(Ruvia, http3_client_reports_requests_beyond_goaway_and_decreasing_cutoffs_a
     }
 }
 
+TEST(Ruvia, http3_goaway_cannot_exclude_an_interim_response) {
+    http3_peers peers;
+    http3_event_log server, client;
+    ASSERT_TRUE(peers.send_request(4, get_request_head, true, server));
+    ASSERT_TRUE(peers.server_.submit_interim_response_head(4, ruvia::http_interim_response_head(ruvia::http_status::early_hints)));
+    ASSERT_TRUE(peers.to_client(client));
+    ASSERT_EQ(client.headers_.size(), 1U);
+    ASSERT_EQ(client.headers_.front().status_, ruvia::http_received_status{103});
+    ASSERT_EQ(peers.client_.submit_request_head(8, get_request_head), ruvia::http_submit_status::accepted);
+    const auto result = receive_http3_wire(peers.client_, 3, wire_goaway(4), false, peers.timestamp_, client);
+    EXPECT_EQ(result.error_code_, ruvia::http3_error_code::id_error);
+    EXPECT_TRUE(client.goaways_.empty() && client.unprocessed_.empty());
+}
+
 TEST(Ruvia, http3_goaway_cannot_exclude_a_final_response_even_after_stream_retirement) {
     for (const bool retired : {false, true}) {
         http3_peers peers;

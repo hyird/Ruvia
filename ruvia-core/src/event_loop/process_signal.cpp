@@ -35,9 +35,21 @@ void validate_signal_list(std::span<const int> signals) {
 }  // namespace
 
 struct process_signal_watcher::impl_type final : std::enable_shared_from_this<impl_type> {
-    impl_type(worker_ref worker_value, callback_type callback) :
-        worker_(std::move(worker_value)),
-        callback_(std::move(callback)) {}
+    explicit impl_type(worker_ref worker_value) noexcept :
+        worker_(std::move(worker_value)) {}
+
+    static std::shared_ptr<impl_type> create(worker_ref worker, std::span<const int> signals, callback_type&& callback) {
+        if (!worker.valid()) {
+            throw std::invalid_argument("process_signal_watcher requires a valid worker_ref");
+        }
+        if (!callback) {
+            throw std::invalid_argument("process_signal_watcher requires a non-empty callback");
+        }
+        validate_signal_list(signals);
+        auto state = std::make_shared<impl_type>(std::move(worker));
+        state->start(signals, std::move(callback));
+        return state;
+    }
 
     ~impl_type() {
         if (signals_.has_value()) {
@@ -48,7 +60,7 @@ struct process_signal_watcher::impl_type final : std::enable_shared_from_this<im
         }
     }
 
-    void start(std::span<const int> signals) {
+    void start(std::span<const int> signals, callback_type&& callback) {
         if (!worker_.is_current()) {
             throw std::logic_error("process_signal_watcher must be constructed on its bound worker");
         }
@@ -57,6 +69,8 @@ struct process_signal_watcher::impl_type final : std::enable_shared_from_this<im
             for (const int signal_number : signals) {
                 signals_->add(signal_number);
             }
+            // A callback move can retire the caller's worker and signal list.
+            callback_ = std::move(callback);
             if (!worker_.register_shutdown(shared_from_this(), &impl_type::shutdown_registration_)) {
                 throw std::runtime_error("cannot start process_signal_watcher on a stopping worker");
             }
@@ -75,42 +89,51 @@ struct process_signal_watcher::impl_type final : std::enable_shared_from_this<im
         defer_cancel();
     }
 
+    // Initiating async_wait may allocate and synchronously reenter shutdown.
+    // Neither the signal set nor the running callback may be retired mid-call.
+    struct activity final {
+        explicit activity(impl_type& owner) noexcept :
+            owner_(owner) {
+            owner_.busy_ = true;
+        }
+        activity(const activity&) = delete;
+        activity& operator=(const activity&) = delete;
+        ~activity() {
+            owner_.busy_ = false;
+            if (owner_.cancelled_.load(std::memory_order_acquire)) {
+                owner_.cancel_on_worker();
+            }
+        }
+        impl_type& owner_;
+    };
+
     void arm() {
         if (cancelled_.load(std::memory_order_acquire) || !signals_.has_value()) {
             return;
         }
-        auto self = shared_from_this();
-        signals_->async_wait([self = std::move(self)](const std::error_code& error, int signal_number) {
+        const activity initiating(*this);
+        signals_->async_wait([self = shared_from_this()](const std::error_code& error, int signal_number) {
             if (error || self->cancelled_.load(std::memory_order_acquire)) {
                 return;
             }
-            self->callback_running_ = true;
-            try {
-                if (self->callback_) {
+            {
+                const activity delivering(*self);
+                try {
                     self->callback_(signal_number);
+                } catch (...) {
+                    report_unhandled_failure("process_signal_watcher callback", std::current_exception());
                 }
-            } catch (...) {
-                report_unhandled_failure("process_signal_watcher callback", std::current_exception());
             }
-            self->callback_running_ = false;
-            if (self->clear_callback_after_run_) {
-                self->clear_callback_after_run_ = false;
-                self->callback_ = nullptr;
-                return;
-            }
-            if (!self->cancelled_.load(std::memory_order_acquire)) {
-                self->arm();
-            }
+            self->arm();
         });
     }
 
     void cancel_on_worker() noexcept {
         cancelled_.store(true, std::memory_order_release);
-        if (callback_running_) {
-            clear_callback_after_run_ = true;
-        } else {
-            callback_ = nullptr;
+        if (busy_) {
+            return;
         }
+        callback_ = nullptr;
         if (signals_.has_value()) {
             std::error_code ignored;
             signals_->cancel(ignored);
@@ -155,29 +178,18 @@ struct process_signal_watcher::impl_type final : std::enable_shared_from_this<im
     worker_ref worker_;
     std::optional<asio::signal_set> signals_;
     callback_type callback_;
-    bool callback_running_{false};
-    bool clear_callback_after_run_{false};
+    bool busy_{false};
     std::atomic<bool> cancelled_{false};
 };
 
 process_signal_watcher::process_signal_watcher(const worker_ref& worker, callback_type on_signal) :
-    process_signal_watcher(worker, std::span<const int>(default_process_signals), std::move(on_signal)) {}
+    impl_(impl_type::create(worker, default_process_signals, std::move(on_signal))) {}
 
-process_signal_watcher::process_signal_watcher(const worker_ref& worker, std::span<const int> signals, callback_type on_signal) {
-    if (!worker.valid()) {
-        throw std::invalid_argument("process_signal_watcher requires a valid worker_ref");
-    }
-    if (!on_signal) {
-        throw std::invalid_argument("process_signal_watcher requires a non-empty callback");
-    }
-    validate_signal_list(signals);
-    auto state = std::make_shared<impl_type>(worker, std::move(on_signal));
-    state->start(signals);
-    impl_ = state;
-}
+process_signal_watcher::process_signal_watcher(const worker_ref& worker, std::span<const int> signals, callback_type on_signal) :
+    impl_(impl_type::create(worker, signals, std::move(on_signal))) {}
 
 process_signal_watcher::process_signal_watcher(const worker_ref& worker, std::initializer_list<int> signals, callback_type on_signal) :
-    process_signal_watcher(worker, std::span<const int>(signals.begin(), signals.size()), std::move(on_signal)) {}
+    impl_(impl_type::create(worker, std::span<const int>(signals.begin(), signals.size()), std::move(on_signal))) {}
 
 process_signal_watcher::process_signal_watcher(process_signal_watcher&&) noexcept = default;
 

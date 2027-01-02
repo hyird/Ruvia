@@ -673,7 +673,7 @@ void store_field_value(value_type&& value, store_type&& store) {
     if constexpr (is_model_scalar<field_type>) {
         store(checked_model_scalar<field_type>(value));
     } else if constexpr (is_model_output_only<field_type> && !std::same_as<raw_input_type, field_type>) {
-        store(field_type(std::forward<value_type>(value)));
+        store(make_model_value<field_type>(std::forward<value_type>(value)));
     } else if constexpr (detail::is_ruvia_string<field_type> && std::is_convertible_v<value_type&&, std::string_view> && !std::is_same_v<raw_input_type, field_type>) {
         if constexpr (std::is_pointer_v<raw_input_type>) {
             if (value == nullptr) {
@@ -1457,16 +1457,7 @@ public:
         return fields_equal<0>(left, right);
     }
 
-    model_storage& operator=(model_storage&& other) {
-        if (this != &other) {
-            detail::model_move_guard::reject_owned(other, this);
-            model_storage moved(std::move(other));
-            fields_ = std::move(moved.fields_);
-            bitsets_ = moved.bitsets_;
-            moved.bitsets_.reset();
-        }
-        return *this;
-    }
+    model_storage& operator=(model_storage&&) = default;
 
     template <fixed_string field>
     [[nodiscard]] const auto& get() const& RUVIA_LIFETIMEBOUND {
@@ -1782,7 +1773,17 @@ public:
     model_base(const model_base&) = delete;
     model_base& operator=(const model_base&) = delete;
     model_base(model_base&&) noexcept = default;
-    model_base& operator=(model_base&&) = default;
+    model_base& operator=(model_base&& other) {
+        if (this != &other) {
+            // Either fields or extensions can own the other node. Detach both
+            // before replacing either part of the destination.
+            detail::model_move_guard::reject_owned(other, this);
+            model_base moved(std::move(other));
+            fields_ = std::move(moved.fields_);
+            extensions_ = std::move(moved.extensions_);
+        }
+        return *this;
+    }
     ~model_base() = default;
 
     [[nodiscard]] derived_type clone() const {
@@ -1818,7 +1819,9 @@ public:
     const auto* try_get() const&& = delete;
 
     template <fixed_string field, typename fallback_type>
-    [[nodiscard]] auto get_or(fallback_type&& fallback) const {
+    [[nodiscard]] auto get_or(fallback_type&& fallback) const
+        requires detail::safe_model_arguments<std::remove_cvref_t<decltype(*try_get<field>())>, fallback_type&&>
+    {
         using value_type = std::remove_cvref_t<decltype(*try_get<field>())>;
         using raw_fallback_type = std::remove_cvref_t<fallback_type>;
         static_assert(std::same_as<raw_fallback_type, value_type> ||
@@ -1827,13 +1830,11 @@ public:
         if (const auto* value = try_get<field>()) {
             return detail::clone_model_value(*value);
         }
-        if constexpr (std::same_as<raw_fallback_type, value_type> && !std::same_as<fallback_type, value_type>) {
-            return detail::clone_model_value(fallback);
-        } else if constexpr (detail::is_ruvia_bytes<value_type> && !std::same_as<raw_fallback_type, value_type>) {
+        if constexpr (detail::is_ruvia_bytes<value_type> && !std::same_as<raw_fallback_type, value_type>) {
             const byte_view bytes(std::forward<fallback_type>(fallback));
             return std::vector<std::byte>(bytes.begin(), bytes.end());
         } else {
-            return value_type(std::forward<fallback_type>(fallback));
+            return detail::make_model_value<value_type>(std::forward<fallback_type>(fallback));
         }
     }
 

@@ -269,9 +269,9 @@ int http3_connection::impl::end_headers_callback(nghttp3_conn*, std::int64_t str
                 self.reject_received_message(*stream);
                 return;
             }
-            if (result != detail::binary_response_result::informational) {
-                self.highest_final_response_id_ = (std::max)(self.highest_final_response_id_, stream_id);
-            }
+            // As with H3_REQUEST_REJECTED, even a 1xx ends eligibility
+            // for replay. Keep that evidence after stream retirement.
+            self.highest_response_id_ = (std::max)(self.highest_response_id_, stream_id);
             // The promise header can arrive with the response or while its
             // status is still blocked on QPACK. The tunnel starts at the 2xx.
             if (raw.deferred_promise_ && stream->message_.tunnel_established()) {
@@ -388,9 +388,9 @@ void http3_connection::impl::report_goaway_unprocessed(std::int64_t goaway_id) {
 int http3_connection::impl::shutdown_callback(nghttp3_conn*, std::int64_t id, void* user_data) noexcept {
     auto& self = *static_cast<impl*>(user_data);
     const bool client = self.role_ == http_connection_role::client;
-    // RFC 9114 §§4.1.1, 5.2: a final response contradicts an inclusive
-    // rejection cutoff. Do not derive retry events from that GOAWAY.
-    if (client && id <= self.highest_final_response_id_) {
+    // RFC 9114 §§4.1.1, 5.2: don't accept an inclusive rejection cutoff
+    // that excludes a request already answered, even provisionally.
+    if (client && id <= self.highest_response_id_) {
         (void)self.fail(http3_error_code::id_error);
         return NGHTTP3_ERR_CALLBACK_FAILURE;
     }

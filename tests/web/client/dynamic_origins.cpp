@@ -1262,6 +1262,7 @@ TEST(Ruvia, http1_client_tunnel_half_close_and_rejected_keep_alive_connect_retir
             if (mode == 1) {
                 co_await read_greeting(tunnel);
             }
+            const auto sent_before = client.executor().stats().plaintext_bytes_sent_;
             for (unsigned p = 0; p != 8; ++p) {
                 std::string payload(16384, 't');
                 auto w = tunnel.stream().write(std::string_view(payload));
@@ -1270,6 +1271,7 @@ TEST(Ruvia, http1_client_tunnel_half_close_and_rejected_keep_alive_connect_retir
             }
             check_client(co_await tunnel.stream().finish());
             check_client(co_await tunnel.stream().finish());
+            EXPECT_EQ(client.executor().stats().plaintext_bytes_sent_ - sent_before, 8U * 16384U);
             if (mode == 0) {
                 co_await read_greeting(tunnel);
             }

@@ -1357,11 +1357,12 @@ TEST(Ruvia, http1_stream_preparation_length_matching_and_trailer_commit_rules) {
         ruvia::http_response_head_buffer out;
         out.append("prev");
         mutated.header("Content-Length", "6");
-        EXPECT_TRUE(ruvia::append_http1_response_head(mutated, out, head_plan).error() == http_response_head_error::response_plan_mismatch && out.view() == "prev");
+        EXPECT_EQ(ruvia::append_http1_response_head(mutated, out, head_plan), tl::unexpected(http_response_head_error::response_plan_mismatch));
+        EXPECT_EQ(out.view(), "prev");
         mutated.remove_header("Content-Length");
-        EXPECT_EQ(ruvia::append_http1_response_head(mutated, out, head_plan).error(), http_response_head_error::response_plan_mismatch);
+        EXPECT_EQ(ruvia::append_http1_response_head(mutated, out, head_plan), tl::unexpected(http_response_head_error::response_plan_mismatch));
         mutated.header("Content-Length", "5, 6");
-        EXPECT_EQ(ruvia::append_http1_response_head(mutated, out, head_plan).error(), http_response_head_error::invalid_message);
+        EXPECT_EQ(ruvia::append_http1_response_head(mutated, out, head_plan), tl::unexpected(http_response_head_error::invalid_message));
         mutated.header("Content-Length", "005, 5");
         EXPECT_TRUE(ruvia::append_http1_response_head(mutated, out, head_plan).has_value() && out.view().ends_with("Content-Length: 5\r\n\r\n"));
     }

@@ -33,6 +33,7 @@
 #include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
+#include "ruvia/async_event.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
 #include "ruvia/http_client.h"
@@ -834,6 +835,8 @@ TEST(Ruvia, http3_client_udp_tunnel_shutdown_and_reused_connection_retry) {
     ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
         shared_port_reservation res(io);
         std::size_t retry_attempts = 0, reset_attempts = 0, post_attempts = 0;
+        ruvia::async_event release_handler;
+        ruvia::stop_token upload_stop;
         ruvia::http_server server(
             loop,
             {.request_stream_ = [&](ruvia::request_stream& s) -> ruvia::task<void> {
@@ -856,6 +859,12 @@ TEST(Ruvia, http3_client_udp_tunnel_shutdown_and_reused_connection_retry) {
             }
             if (path == "/hello") {
                 s.response().set(ruvia::response::text("hello"));
+            } else if (path == "/early-response") {
+                // Keep the handler alive so it cannot send STOP_SENDING on return.
+                upload_stop = s.stop_token();
+                const auto sent = co_await s.response().send(ruvia::response::text("early"));
+                EXPECT_EQ(sent.body_bytes_, 5U);
+                (void)co_await release_handler.wait(s.worker(), {.stop_token_ = upload_stop});
             } else if (path == "/retry-once") {
                 ++retry_attempts == 1 ? s.transport().abort() : s.response().set(ruvia::response::text("retried-ok"));
             } else if (path == "/single-reset") {
@@ -925,6 +934,15 @@ TEST(Ruvia, http3_client_udp_tunnel_shutdown_and_reused_connection_retry) {
                     auto warm = unwrap_client(co_await rc.executor().get("/hello").send());
                     const auto id1 = warm.connection_info().id_;
                     EXPECT_EQ(co_await read_text(warm), "hello");
+                    auto upload = unwrap_client(co_await rc.executor().post("/early-response").upload());
+                    auto early = unwrap_client(co_await upload.response());
+                    EXPECT_EQ(co_await read_text(early), "early");
+                    EXPECT_FALSE(upload.body().writable());
+                    EXPECT_EQ(co_await release_handler.wait(worker, {.timeout_ = client_timeout, .stop_token_ = upload_stop}), ruvia::wait_status::cancelled);
+                    release_handler.set();
+                    auto sibling = unwrap_client(co_await rc.executor().get("/hello").send());
+                    EXPECT_EQ(sibling.connection_info().id_, id1);
+                    EXPECT_EQ(co_await read_text(sibling), "hello");
                     auto retried = unwrap_client(co_await rc.executor().get("/retry-once").send());
                     EXPECT_TRUE(retry_attempts == 2U && retried.connection_info().id_ != id1 && co_await read_text(retried) == "retried-ok");
                     EXPECT_FALSE((co_await rc.executor().get("/single-reset").send()).has_value());

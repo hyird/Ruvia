@@ -830,6 +830,14 @@ TEST(RuviaCoreChannelTest, OneshotReplyAndSenderDrop) {
     EXPECT_EQ(sum, 42);
 }
 
+TEST(RuviaCoreCombinatorsTest, SyncWaitKeepsBorrowedFactoryArgumentAliveAcrossSuspension) {
+    const auto on_worker = ruvia::sync_wait([](ruvia::worker_ref&& worker) -> ruvia::task<bool> {
+        co_await ruvia::yield(worker);
+        co_return worker.is_current();
+    });
+    EXPECT_TRUE(on_worker);
+}
+
 TEST(RuviaCoreCombinatorsTest, WhenAllWhenAnyYieldAndCallOn) {
     ruvia::worker_pool pool({.worker_count_ = 2});
     pool.start();

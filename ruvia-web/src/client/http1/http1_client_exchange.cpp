@@ -566,7 +566,11 @@ task<void> http1_client_exchange::write_tunnel_output(http_client_output_queue& 
                 const auto bytes_value = output.chunk_ready() ? chunk.view() : std::string_view{};
                 error = co_await tunnel.write_bytes(bytes_value, ending, completed_bytes);
             }
+#if defined(_WIN32)
+            // Only the Windows tunnel writes directly to the socket/TLS
+            // stream. POSIX uses client_tcp_transport::write, which counts it.
             pool_.wire_counters().sent_ += completed_bytes;
+#endif
             write_timer.cancel();
             if (shared_inactivity_armed_ && completed_bytes != 0) {
                 deadlines_.on_send_progress(false);

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+#include <tl/expected.hpp>
 
 #include "content_decoding_fixture.h"
 #include "ruvia/binary_text_encoding.h"
@@ -106,6 +107,13 @@ struct alloc_probe final {
         off += step_sz;
     } while (off < in.size());
     return std::nullopt;
+}
+
+[[nodiscard]] std::string require_encoded(tl::expected<std::string, ruvia::http_content_encode_error> result) {
+    if (!result) {
+        throw std::runtime_error("content encoding failed: " + testing::PrintToString(result.error()));
+    }
+    return std::move(*result);
 }
 
 [[nodiscard]] std::string write_finish(http_content_encoder& enc, std::string_view in) {
@@ -204,7 +212,7 @@ TEST(RuviaHttpPublicApi, content_decoder_all_codings_streaming_limits_truncation
     const std::string stream_plain = std::string(257, 's') + " streaming payload", limit_plain(512, 'b'), bomb_plain(1u << 20, 'a');
     std::array<char, 1> one{};
     for (const auto coding : all_codings) {
-        const auto wire = encode_http_content(coding, stream_plain, {.max_encoded_bytes_ = stream_plain.size() + 256}).value();
+        const auto wire = require_encoded(encode_http_content(coding, stream_plain, {.max_encoded_bytes_ = stream_plain.size() + 256}));
         ruvia::http_content_decoder dec(coding, {.max_decoded_bytes_ = stream_plain.size()});
         for (const std::size_t frag : {1U, 7U}) {
             std::string out;
@@ -213,17 +221,18 @@ TEST(RuviaHttpPublicApi, content_decoder_all_codings_streaming_limits_truncation
             dec.reset();
             EXPECT_TRUE(rep.holds<ruvia::decode_complete>() && rep.consumed_bytes() == 0U && dec.state() == ruvia::codec_state::active);
         }
-        const auto lim_wire = encode_http_content(coding, limit_plain, {.max_encoded_bytes_ = limit_plain.size() + 256}).value();
+        const auto lim_wire = require_encoded(encode_http_content(coding, limit_plain, {.max_encoded_bytes_ = limit_plain.size() + 256}));
         for (const std::size_t cap : {std::size_t{0}, limit_plain.size() - 1, limit_plain.size()}) {
             ruvia::http_content_decoder ldec(coding, {.max_decoded_bytes_ = cap});
             std::string out;
             const auto err = decode_stream(ldec, lim_wire, out, 0, 17);
             EXPECT_TRUE(out.size() <= cap && (cap == limit_plain.size() ? (!err && ldec.finish_input().holds<ruvia::decode_complete>() && out == limit_plain) : (err == http_content_decode_error::decoded_size_exceeded && out == limit_plain.substr(0, cap) && ldec.state() == ruvia::codec_state::failed && ldec.finish_input().holds<ruvia::http_content_decode_failure>())));
         }
-        const auto empty_wire = encode_http_content(coding, {}, {.max_encoded_bytes_ = 256}).value();
+        const auto empty_wire = require_encoded(encode_http_content(coding, {}, {.max_encoded_bytes_ = 256}));
         ruvia::http_content_decoder edec(coding, {.max_decoded_bytes_ = 0});
         std::string eout;
-        EXPECT_TRUE(!decode_stream(edec, empty_wire, eout) && edec.finish_input().holds<ruvia::decode_complete>() && eout.empty() && decoded(coding, {}, 0).empty() && decode_http_content(std::array{coding}, empty_wire, {.max_decoded_bytes_ = 0}).value().empty());
+        EXPECT_TRUE(!decode_stream(edec, empty_wire, eout) && edec.finish_input().holds<ruvia::decode_complete>() && eout.empty() && decoded(coding, {}, 0).empty());
+        EXPECT_EQ(decode_http_content(std::array{coding}, empty_wire, {.max_decoded_bytes_ = 0}), "");
         if (coding == http_content_coding::identity) {
             continue;
         }
@@ -239,7 +248,8 @@ TEST(RuviaHttpPublicApi, content_decoder_all_codings_streaming_limits_truncation
             tdec.reset();
             EXPECT_TRUE(tdec.finish_input().holds<ruvia::decode_complete>());
         }
-        const auto first = encode_http_content(coding, "first", {.max_encoded_bytes_ = 256}).value(), second = encode_http_content(coding, "second", {.max_encoded_bytes_ = 256}).value();
+        const auto first = require_encoded(encode_http_content(coding, "first", {.max_encoded_bytes_ = 256}));
+        const auto second = require_encoded(encode_http_content(coding, "second", {.max_encoded_bytes_ = 256}));
         EXPECT_EQ(decode_error(coding, first + "trailing-garbage", 1024), http_content_decode_error::invalid_content);
         ruvia::http_content_decoder cdec(coding, {.max_decoded_bytes_ = 11});
         std::string cout;
@@ -252,9 +262,10 @@ TEST(RuviaHttpPublicApi, content_decoder_all_codings_streaming_limits_truncation
         } else {
             EXPECT_EQ(cerr, http_content_decode_error::invalid_content);
         }
-        EXPECT_EQ(decode_error(coding, encode_http_content(coding, bomb_plain, {.max_encoded_bytes_ = 65536}).value(), 1024), http_content_decode_error::decoded_size_exceeded);
+        EXPECT_EQ(decode_error(coding, require_encoded(encode_http_content(coding, bomb_plain, {.max_encoded_bytes_ = 65536})), 1024), http_content_decode_error::decoded_size_exceeded);
     }
-    EXPECT_TRUE(decode_http_content(std::array{http_content_coding::gzip, http_content_coding::brotli, http_content_coding::zstd}, {}, {.max_decoded_bytes_ = 0, .memory_ = &exhausted}).value().empty() && !zstd_round_trip(std::string(4096, 'z'), 4).has_value());
+    EXPECT_EQ(decode_http_content(std::array{http_content_coding::gzip, http_content_coding::brotli, http_content_coding::zstd}, {}, {.max_decoded_bytes_ = 0, .memory_ = &exhausted}), "");
+    EXPECT_FALSE(zstd_round_trip(std::string(4096, 'z'), 4));
 }
 
 TEST(RuviaHttpPublicApi, content_decoder_codec_specific_framing_and_stacked_pipelines) {
@@ -282,7 +293,7 @@ TEST(RuviaHttpPublicApi, content_decoder_codec_specific_framing_and_stacked_pipe
     }
     const std::string big_z(9 * 1024 * 1024, 'w');
     EXPECT_EQ(decode_error(http_content_coding::zstd, zstd_compress_with_window(big_z, 24), big_z.size()), http_content_decode_error::invalid_content);
-    EXPECT_EQ(decoded(http_content_coding::zstd, encode_http_content(http_content_coding::zstd, big_z, {.max_encoded_bytes_ = big_z.size()}).value(), big_z.size()), big_z);
+    EXPECT_EQ(decoded(http_content_coding::zstd, require_encoded(encode_http_content(http_content_coding::zstd, big_z, {.max_encoded_bytes_ = big_z.size()})), big_z.size()), big_z);
 
     // Gzip: concatenated empty, optional-header/FHCRC/flushed, and NUL-containing members at every split.
     constexpr std::string_view em("\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00", 20), fm("\x1f\x8b\x08\x1e\x00\x00\x00\x00\x00\xff\x06\x00\x53\x54\x02\x00\x7a\x21\x74\x69\x6e\x79\x2e\x74\x78\x74\x00\x66\x69\x78\x74\x75\x72\x65\x00\xa4\x39\x72\x04\x00\x00\x00\xff\xff\x4a\x4a\x06\x00\x00\x00\xff\xff\x53\x04\x00\x30\xd7\x06\x4b\x04\x00\x00\x00", 63), sm("\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\x63\x88\x02\x00\x15\xaa\x67\xca\x02\x00\x00\x00", 22), gplain("Abc!\0Z", 6);
@@ -313,18 +324,18 @@ TEST(RuviaHttpPublicApi, content_decoder_codec_specific_framing_and_stacked_pipe
     // Stacked pipelines: outer member validation after inner end, empty gzip+identity+br, and 1B fragmented br+zstd.
     constexpr std::array dg{http_content_coding::deflate, http_content_coding::gzip};
     const auto first = gzip_compress(zlib_deflate_compress("done")), empty_gz = gzip_compress("");
-    EXPECT_EQ(decode_http_content(dg, first + empty_gz).value(), "done");
+    EXPECT_EQ(decode_http_content(dg, first + empty_gz), "done");
     for (const auto& bad : {empty_gz, first + gzip_compress("!"), first + empty_gz.substr(0, empty_gz.size() - 1)}) {
-        EXPECT_EQ(decode_http_content(dg, bad).error(), http_content_decode_error::invalid_content);
+        EXPECT_EQ(decode_http_content(dg, bad), tl::unexpected(http_content_decode_error::invalid_content));
     }
-    EXPECT_TRUE(decode_http_content(std::array{http_content_coding::gzip, http_content_coding::identity, http_content_coding::brotli}, brotli_compress(empty_gz), {.max_decoded_bytes_ = empty_gz.size()}).value().empty());
+    EXPECT_EQ(decode_http_content(std::array{http_content_coding::gzip, http_content_coding::identity, http_content_coding::brotli}, brotli_compress(empty_gz), {.max_decoded_bytes_ = empty_gz.size()}), "");
 
     const std::string splain = std::string(1024, 'x') + " stacked content";
     const auto inner = brotli_compress(splain);
     const auto swire = zstd_compress(std::string_view(inner).substr(0, inner.size() / 2)) + zstd_compress(std::string_view(inner).substr(inner.size() / 2));
     const auto field = parse_http_content_coding("br, zstd");
     const ruvia::http_content_decode_options sopts{.max_decoded_bytes_ = splain.size()};
-    EXPECT_EQ(decode_http_content(field.codings(), swire, sopts).value(), splain);
+    EXPECT_EQ(decode_http_content(field.codings(), swire, sopts), splain);
     ruvia::http_content_decoder odec(field.codings().back(), sopts), idec(field.codings().front(), sopts);
     out.clear();
     for (const char& b : swire) {
@@ -338,7 +349,7 @@ TEST(RuviaHttpPublicApi, content_codec_memory_budgets_c_boundary_rethrow_and_lat
     const std::string plain(512, 'm');
     for (const auto coding : compressing_codings) {
         SCOPED_TRACE(ruvia::http_content_coding_token(coding));
-        const auto wire = encode_http_content(coding, plain, {.max_encoded_bytes_ = 1024}).value();
+        const auto wire = require_encoded(encode_http_content(coding, plain, {.max_encoded_bytes_ = 1024}));
         alloc_probe probe;
         ruvia::http_codec_memory mem(32 * 1024 * 1024, probe.callbacks());
         {
@@ -350,7 +361,10 @@ TEST(RuviaHttpPublicApi, content_codec_memory_budgets_c_boundary_rethrow_and_lat
             enc.reset();
             dec.reset();
         }
-        EXPECT_TRUE(mem.live_bytes() == 0U && probe.live_ == 0U && decode_http_content(coding, wire, {.max_decoded_bytes_ = plain.size(), .memory_ = &mem}).value() == plain && mem.live_bytes() == 0U);
+        EXPECT_EQ(mem.live_bytes(), 0U);
+        EXPECT_EQ(probe.live_, 0U);
+        EXPECT_EQ(decode_http_content(coding, wire, {.max_decoded_bytes_ = plain.size(), .memory_ = &mem}), plain);
+        EXPECT_EQ(mem.live_bytes(), 0U);
         ruvia::http_codec_memory exhausted(0);
         EXPECT_THROW((void)http_content_encoder(coding, {.memory_ = &exhausted}), std::bad_alloc);
         EXPECT_THROW((void)ruvia::http_content_decoder(coding, {.max_decoded_bytes_ = plain.size(), .memory_ = &exhausted}), std::bad_alloc);
@@ -426,7 +440,7 @@ TEST(RuviaHttpPublicApi, content_encoder_streaming_levels_caps_flushes_aliasing_
         EXPECT_EQ(decoded(coding, out, 12), "prefixsuffix");
         enc.reset();
         enc.write({}, out);
-        EXPECT_EQ(decoded(coding, enc.encode("fresh", {.max_encoded_bytes_ = 1024}).value(), 5), "fresh");
+        EXPECT_EQ(decoded(coding, require_encoded(enc.encode("fresh", {.max_encoded_bytes_ = 1024})), 5), "fresh");
     }
 
     // Coding-specific compression levels preserved across reset(), invalid levels rejected.
@@ -434,7 +448,7 @@ TEST(RuviaHttpPublicApi, content_encoder_streaming_levels_caps_flushes_aliasing_
     for (const auto coding : compressing_codings) {
         for (const int lvl : coding == http_content_coding::brotli ? std::array{0, 5, 11} : (coding == http_content_coding::zstd ? std::array{-3, 1, 5} : std::array{-1, 0, 9})) {
             const ruvia::http_content_encoder_options opts{.compression_level_ = lvl};
-            EXPECT_EQ(decoded(coding, encode_http_content(coding, lplain, {.max_encoded_bytes_ = 2048}, opts).value(), lplain.size()), lplain);
+            EXPECT_EQ(decoded(coding, require_encoded(encode_http_content(coding, lplain, {.max_encoded_bytes_ = 2048}, opts)), lplain.size()), lplain);
             http_content_encoder enc(coding, opts);
             std::string first_out;
             for (unsigned i = 0; i != 2; ++i) {
@@ -454,10 +468,17 @@ TEST(RuviaHttpPublicApi, content_encoder_streaming_levels_caps_flushes_aliasing_
     // Exact output caps, write-after-finish rejection, empty flushes, and flush-before-finish visibility.
     const std::string cap_in(2048, 'e');
     for (const auto c : compressing_codings) {
-        const auto full = encode_http_content(c, cap_in, {.max_encoded_bytes_ = cap_in.size()}).value();
-        EXPECT_TRUE(encode_http_content(c, cap_in, {.max_encoded_bytes_ = full.size()}).value().size() == full.size() && encode_http_content(c, cap_in, {.max_encoded_bytes_ = full.size() - 1}).error() == ruvia::http_content_encode_error::encoded_size_exceeded && encode_http_content(c, {}, {.max_encoded_bytes_ = 0}).error() == ruvia::http_content_encode_error::encoded_size_exceeded && encode_http_content(c, cap_in, {.max_encoded_bytes_ = 0}).error() == ruvia::http_content_encode_error::encoded_size_exceeded);
+        const auto full = require_encoded(encode_http_content(c, cap_in, {.max_encoded_bytes_ = cap_in.size()}));
+        ASSERT_FALSE(full.empty());
+        const auto exceeded = tl::unexpected(ruvia::http_content_encode_error::encoded_size_exceeded);
+        EXPECT_EQ(encode_http_content(c, cap_in, {.max_encoded_bytes_ = full.size()}), full);
+        EXPECT_EQ(encode_http_content(c, cap_in, {.max_encoded_bytes_ = full.size() - 1}), exceeded);
+        EXPECT_EQ(encode_http_content(c, {}, {.max_encoded_bytes_ = 0}), exceeded);
+        EXPECT_EQ(encode_http_content(c, cap_in, {.max_encoded_bytes_ = 0}), exceeded);
     }
-    EXPECT_TRUE(encode_http_content(http_content_coding::identity, "identity", {.max_encoded_bytes_ = 8}).value() == "identity" && encode_http_content(http_content_coding::identity, "identity", {.max_encoded_bytes_ = 0}).error() == ruvia::http_content_encode_error::encoded_size_exceeded && encode_http_content(http_content_coding::identity, {}, {.max_encoded_bytes_ = 0}).value().empty());
+    EXPECT_EQ(encode_http_content(http_content_coding::identity, "identity", {.max_encoded_bytes_ = 8}), "identity");
+    EXPECT_EQ(encode_http_content(http_content_coding::identity, "identity", {.max_encoded_bytes_ = 0}), tl::unexpected(ruvia::http_content_encode_error::encoded_size_exceeded));
+    EXPECT_EQ(encode_http_content(http_content_coding::identity, {}, {.max_encoded_bytes_ = 0}), "");
     for (const auto c : all_codings) {
         EXPECT_THROW((void)http_content_encoder(c, {.compression_level_ = (std::numeric_limits<int>::max)()}), std::invalid_argument);
         http_content_encoder enc(c);
@@ -499,8 +520,12 @@ TEST(RuviaHttpPublicApi, content_encoder_streaming_levels_caps_flushes_aliasing_
     for (const std::size_t sz : {std::size_t{0}, std::size_t{8191}, std::size_t{8192}, std::size_t{8193}, std::size_t{65537}, std::size_t{(4u << 20) + 1}}) {
         const auto in = sample_body(sz, 0x12345678, true);
         for (const auto c : {http_content_coding::gzip, http_content_coding::brotli, http_content_coding::zstd}) {
-            const auto full = encode_http_content(c, in, {.max_encoded_bytes_ = sz * 2 + 1024}).value();
-            EXPECT_TRUE(!full.empty() && decoded(c, full, sz) == in && (sz < 8192 || full.size() > 8192) && encode_http_content(c, in, {.max_encoded_bytes_ = full.size()}).value() == full && !encode_http_content(c, in, {.max_encoded_bytes_ = full.size() - 1}).has_value());
+            const auto full = require_encoded(encode_http_content(c, in, {.max_encoded_bytes_ = sz * 2 + 1024}));
+            ASSERT_FALSE(full.empty());
+            EXPECT_EQ(decoded(c, full, sz), in);
+            EXPECT_TRUE(sz < 8192 || full.size() > 8192);
+            EXPECT_EQ(encode_http_content(c, in, {.max_encoded_bytes_ = full.size()}), full);
+            EXPECT_EQ(encode_http_content(c, in, {.max_encoded_bytes_ = full.size() - 1}), tl::unexpected(ruvia::http_content_encode_error::encoded_size_exceeded));
         }
     }
     const auto alias_in = sample_body(8 * 1024 * 1024 + 37, 0x7313fc6dU, true);
@@ -513,7 +538,11 @@ TEST(RuviaHttpPublicApi, content_encoder_streaming_levels_caps_flushes_aliasing_
             http_content_encoder enc(c);
             enc.write(std::string_view(out).substr(off, alias_in.size()), out, true);
             enc.finish(out);
-            EXPECT_TRUE(std::string_view(out).substr(0, off) == std::string(off, 'p') && std::string_view(out).substr(off, alias_in.size()) == alias_in && std::string_view(out).substr(pad_off, pfx - pad_off) == std::string(pfx - pad_off, '#') && decode_http_content(std::array{c}, std::string_view(out).substr(pfx), {.max_decoded_bytes_ = alias_in.size()}).value() == alias_in);
+            ASSERT_GE(out.size(), pfx);
+            EXPECT_EQ(std::string_view(out).substr(0, off), std::string(off, 'p'));
+            EXPECT_EQ(std::string_view(out).substr(off, alias_in.size()), alias_in);
+            EXPECT_EQ(std::string_view(out).substr(pad_off, pfx - pad_off), std::string(pfx - pad_off, '#'));
+            EXPECT_EQ(decode_http_content(std::array{c}, std::string_view(out).substr(pfx), {.max_decoded_bytes_ = alias_in.size()}), alias_in);
         }
     }
     for (const bool spare : {false, true}) {
@@ -597,8 +626,10 @@ TEST(Ruvia, http_content_coding_headers_stack_bounds_and_protocol_errors) {
     const auto bad_tail = parse_http_content_coding(depth_val + ", bad coding");
     EXPECT_NE(bad_tail.invalid(), nullptr);
     constexpr std::array id_stack{http_content_coding::identity, http_content_coding::identity};
-    const auto gz_a = encode_http_content(http_content_coding::gzip, "a", {.max_encoded_bytes_ = 128}).value();
-    EXPECT_TRUE(decode_http_content(id_stack, "plain", {.max_decoded_bytes_ = 5}).value() == "plain" && decode_http_content(id_stack, "plain", {.max_decoded_bytes_ = 4}).error() == http_content_decode_error::decoded_size_exceeded && decode_http_content(std::array{http_content_coding::gzip, http_content_coding::identity}, gz_a, {.max_decoded_bytes_ = 1}).error() == http_content_decode_error::decoded_size_exceeded);
+    const auto gz_a = require_encoded(encode_http_content(http_content_coding::gzip, "a", {.max_encoded_bytes_ = 128}));
+    EXPECT_EQ(decode_http_content(id_stack, "plain", {.max_decoded_bytes_ = 5}), "plain");
+    EXPECT_EQ(decode_http_content(id_stack, "plain", {.max_decoded_bytes_ = 4}), tl::unexpected(http_content_decode_error::decoded_size_exceeded));
+    EXPECT_EQ(decode_http_content(std::array{http_content_coding::gzip, http_content_coding::identity}, gz_a, {.max_decoded_bytes_ = 1}), tl::unexpected(http_content_decode_error::decoded_size_exceeded));
     // Protocol error status mapping, memory cap validation, excessive layers, and request body failures.
     constexpr auto bad_c = static_cast<http_content_coding>(255);
     using err_case = std::tuple<std::vector<http_content_coding>, std::string_view, std::size_t, ruvia::http_status_code>;
@@ -607,7 +638,8 @@ TEST(Ruvia, http_content_coding_headers_stack_bounds_and_protocol_errors) {
         EXPECT_TRUE(!r && ruvia::make_http_protocol_error(r.error(), ruvia::http_coding_field::content_encoding).status() == status);
     }
     ruvia::http_codec_memory exhausted(0);
-    EXPECT_TRUE(decode_http_content(std::array{bad_c, http_content_coding::gzip}, "x", {.memory_ = &exhausted}).error() == http_content_decode_error::unsupported_coding && decode_http_content(std::vector<http_content_coding>(ruvia::max_content_codings + 1, http_content_coding::identity), "ok").error() == http_content_decode_error::unsupported_coding);
+    EXPECT_EQ(decode_http_content(std::array{bad_c, http_content_coding::gzip}, "x", {.memory_ = &exhausted}), tl::unexpected(http_content_decode_error::unsupported_coding));
+    EXPECT_EQ(decode_http_content(std::vector<http_content_coding>(ruvia::max_content_codings + 1, http_content_coding::identity), "ok"), tl::unexpected(http_content_decode_error::unsupported_coding));
     EXPECT_THROW((void)ruvia::http_content_decoder(http_content_coding::gzip, {.max_memory_bytes_ = 0}), std::invalid_argument);
     EXPECT_THROW((void)decode_http_content(std::array{http_content_coding::gzip}, {}, {.max_memory_bytes_ = 0}), std::invalid_argument);
     EXPECT_THROW((void)http_content_encoder(http_content_coding::gzip, {.max_memory_bytes_ = 0}), std::invalid_argument);
@@ -778,7 +810,7 @@ TEST(RuviaHttpPublicApi, response_custom_codings_validators_vary_and_http1_round
     const auto wsel = ruvia::http_response_coding_selection_for(rmsg.msg().state_.request()).select(cands);
     ASSERT_TRUE(wsel.acceptable() && wsel.coding() == http_content_coding::deflate);
     constexpr std::string_view notes = "Release notes for today.\nRelease notes for today.\nRelease notes for today.\n";
-    auto coded = encode_http_content(wsel.coding(), notes, {.max_encoded_bytes_ = 256}).value();
+    auto coded = require_encoded(encode_http_content(wsel.coding(), notes, {.max_encoded_bytes_ = 256}));
     const auto clen = coded.size();
     ruvia::http_response wresp;
     for (const auto& [k, v] : {std::pair{"Content-Type", "text/plain; charset=utf-8"}, std::pair{"ETag", R"("notes-v1")"}, std::pair{"Accept-Ranges", "bytes"}}) {
@@ -832,7 +864,8 @@ TEST(RuviaHttpPublicApi, response_custom_codings_validators_vary_and_http1_round
         const std::string post_wire = "POST /notes HTTP/1.1\r\nHost: example.test\r\n" + std::string(hdrs) + "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
         const auto m = parse_http1_request_message(post_wire);
         const auto cc = ruvia::parse_http_request_content_coding(m.state_.request());
-        EXPECT_TRUE(m.complete() && !cc.invalid() && !cc.unsupported() && decode_http_content(cc.codings(), m.body_, {.max_decoded_bytes_ = decoded_body_limit}).value() == expected);
+        ASSERT_TRUE(m.complete() && !cc.invalid() && !cc.unsupported());
+        EXPECT_EQ(decode_http_content(cc.codings(), m.body_, {.max_decoded_bytes_ = decoded_body_limit}), expected);
     };
     decode_post("cOnTeNt-EnCoDiNg: DeFlAtE\r\n", zlib_deflate_compress("Release notes for today.\n"), "Release notes for today.\n");
     constexpr std::string_view utf8_plain = "Caf\xc3\xa9 du matin.\n";

@@ -67,6 +67,12 @@ struct ruvia_map_traits<model_map<mapped_type>> final : std::true_type {
     using value_type = mapped_type;
 };
 
+// Intercept implicit T -> optional<T> moves before they consume a possible
+// ancestor of the destination array.
+template <typename element_type, typename source_type>
+concept wraps_model_move = is_optional_v<element_type> && !std::same_as<element_type, source_type> &&
+    !std::is_scalar_v<source_type> && adopts_model_argument<element_type, source_type> && std::convertible_to<source_type&&, element_type>;
+
 template <typename derived_type, typename element_type>
 class model_sequence_mixin {
     static constexpr bool is_bool = std::same_as<element_type, bool>;
@@ -156,7 +162,7 @@ public:
         (void)derived().emplace_back(std::move(value));
     }
     template <typename source_type>
-        requires(is_model_output_view<element_type> && safe_model_arguments<element_type, source_type&&>)
+        requires((is_model_output_view<element_type> && safe_model_arguments<element_type, source_type&&>) || wraps_model_move<element_type, source_type>)
     void push_back(source_type&& value) & {
         (void)derived().emplace_back(std::forward<source_type>(value));
     }
@@ -281,6 +287,12 @@ public:
         requires(detail::is_model_output_view<t_type> && detail::safe_model_arguments<t_type, source_type&&>)
     void resize(size_type count, source_type&& value) & {
         items_.resize(count, t_type(std::forward<source_type>(value)));
+    }
+
+    template <typename source_type>
+        requires detail::wraps_model_move<t_type, source_type>
+    void resize(size_type count, source_type&& value) & {
+        resize(count, detail::prepare_model_element<t_type>(*this, std::move(value)));
     }
 
     void resize(size_type count, const t_type& value) &

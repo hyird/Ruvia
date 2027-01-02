@@ -631,6 +631,22 @@ TEST(Ruvia, db_postgresql_live_transaction_modes_and_nested_savepoints) {
             co_await tx.commit();
         });
 
+        // A raw ROLLBACK removes the savepoint. PostgreSQL reports idle
+        // after rejecting recovery, but the failed lease must not be reused.
+        const auto failed_pid = co_await db.in_transaction([](db_transaction& tx) -> task<int> {
+            const auto before = co_await tx.query("SELECT pg_backend_pid() AS pid");
+            struct callback_failure final {};
+            EXPECT_THROW(co_await tx.in_savepoint("lost", [&tx]() -> task<void> {
+                (void)co_await tx.execute("ROLLBACK");
+                throw callback_failure{};
+            }),
+                callback_failure);
+            EXPECT_FALSE(tx.active());
+            co_return before.front().at("pid").as<int>().value();
+        });
+        const auto after = co_await db.query("SELECT pg_backend_pid() AS pid");
+        EXPECT_NE(after.front().at("pid").as<int>(), failed_pid);
+
         // Fail at COMMIT, after the callback has already returned a result.
         // The replay must release that result before invoking user code again.
         int completed = 0;

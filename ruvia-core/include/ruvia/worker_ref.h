@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string_view>
@@ -334,9 +335,12 @@ public:
     template <typename payload_type, typename wrap_type>
         requires std::invocable<wrap_type&, payload_type&&> && std::convertible_to<std::invoke_result_t<wrap_type&, payload_type&&>, move_only_function<void()>>
     [[nodiscard]] delivery_result<payload_type, post_status, post_status::accepted> post_payload(payload_type payload, wrap_type wrap) const {
+        if (detail::is_null_callable(wrap)) {
+            throw std::invalid_argument("worker post requires a callable payload wrapper");
+        }
         using result_type = delivery_result<payload_type, post_status, post_status::accepted>;
-        auto build = [&]() -> move_only_function<void()> {
-            return wrap(std::move(payload));
+        auto build = [&wrap, &payload]() -> move_only_function<void()> {
+            return std::invoke(wrap, std::move(payload));
         };
         const auto status = post_factory(function_ref<move_only_function<void()>()>(build));
         if (status != post_status::accepted) {

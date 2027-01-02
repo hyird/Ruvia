@@ -272,7 +272,7 @@ task<void> redis_pool::execute_exclusive_wire(redis_request_wire wire, redis_rep
         if (!connection.reusable_idle()) {
             co_await connection.connect(&operation_timeout_value, command_timeout_);
         }
-        slots_.throw_if_aborted(slot);
+        slots_.require_active(stop_token_value.stop_requested());
 
         auto& write_buffer = connection.write_buffer();
         if (auto* owned = std::get_if<std::string>(&wire)) {
@@ -675,7 +675,7 @@ task<std::vector<redis_value>> redis_pool::execute_pipeline(redis_batch_wire com
         if (!connection.reusable_idle()) {
             co_await connection.connect(&operation_timeout_value, command_timeout_);
         }
-        slots_.throw_if_aborted(slot);
+        slots_.require_active(options.stop_token_.stop_requested());
 
         const auto deadline_value = operation_timeout_value.constrained_by(command_timeout_);
         if (mode == redis_batch_mode::pipeline) {
@@ -694,7 +694,7 @@ task<std::vector<redis_value>> redis_pool::execute_pipeline(redis_batch_wire com
             }
             co_return result;
         }
-        reply = co_await execute_transaction(slot, commands, deadline_value);
+        reply = co_await execute_transaction(slot, commands, deadline_value, options.stop_token_);
         if (reply.value_.is_null()) {
             throw redis_error(backend_error_code::protocol_error, "unexpected redis transaction conflict without WATCH");
         }

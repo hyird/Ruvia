@@ -164,7 +164,9 @@ http2_stream_state* http2_engine::find_outbound_stream(http_stream_id stream_id)
         return nullptr;
     }
     auto* stream = streams_.find(*native_id);
-    return stream != nullptr && !stream->is_aborted() ? stream : nullptr;
+    // Outstanding receive credit retains storage, not an outbound stream
+    // after both END_STREAMs (RFC 9113 §5.1).
+    return stream != nullptr && !stream->closed() ? stream : nullptr;
 }
 
 bool http2_engine::priority_limit_allows(std::size_t idle) {

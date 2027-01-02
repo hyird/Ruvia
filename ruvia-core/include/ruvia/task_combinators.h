@@ -371,10 +371,13 @@ template <typename fn_type>
     worker_pool pool(std::move(options));
     pool.start();
     const auto worker = pool.worker(0);
+    // A coroutine factory may borrow its worker_ref&& until completion, or
+    // consume it immediately. Keep the argument alive and submission independent.
+    auto argument = worker;
     std::exception_ptr failure;
     std::optional<detail::combinator_slot_t<result_type>> value;
     try {
-        auto submitted = worker.submit(fn(worker));
+        auto submitted = worker.submit(std::invoke(fn, std::move(argument)));
         if (!submitted.ok()) {
             throw std::runtime_error("sync_wait failed to submit task to temporary worker pool");
         }

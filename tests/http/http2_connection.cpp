@@ -187,6 +187,10 @@ TEST(Ruvia, http2_public_send_window_lifecycle_credit_reset_and_closed_updates) 
         ASSERT_EQ(submit_buffered_response(server, 1, ruvia::http_response{}), ruvia::http_submit_status::accepted);
         EXPECT_EQ(server.stream_receive_status(1), ruvia::http2_stream_receive_status::ended);
         EXPECT_FALSE(server.send_window_state(1));
+        ASSERT_TRUE(log.held_credit_ && log.held_credit_->valid());
+        EXPECT_EQ(server.submit_data(1, "late").status_, ruvia::http_data_submit_status::closed);
+        EXPECT_EQ(server.finish_stream(1), ruvia::http_finish_status::closed);
+        EXPECT_TRUE(rejected_with(server.submit_response_head(1, ruvia::http_response{}), ruvia::http_response_head_error::closed));
         log.held_credit_.reset();
         EXPECT_EQ(server.stream_receive_status(1), ruvia::http2_stream_receive_status::closed);
         (void)ruvia::test::drain_output(server);

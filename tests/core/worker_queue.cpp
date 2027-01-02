@@ -177,6 +177,24 @@ struct scoped_failure_sink final {
 
 }  // namespace ruvia::test::worker_queue_tests
 
+TEST(Ruvia, worker_queue_payload_rejects_null_wrapper_and_invokes_member_on_owned_value) {
+    struct payload final {
+        int& received_;
+        ruvia::move_only_function<void()> wrap() && {
+            return [&received = received_] {
+                received = 17;
+            };
+        }
+    };
+    int received = 0;
+    ruvia::test::handoff_worker owner(1);
+    using wrapper = decltype(&payload::wrap);
+    EXPECT_THROW((void)owner.worker_.post_payload(payload{received}, wrapper{}), std::invalid_argument);
+    ASSERT_TRUE(owner.worker_.post_payload(payload{received}, &payload::wrap).accepted());
+    owner.stop_and_run();
+    EXPECT_EQ(received, 17);
+}
+
 TEST(Ruvia, worker_queue_fairness_factory_admission_and_asio_interop) {
     // 1. Reposting yields to io_context between batches.
     {

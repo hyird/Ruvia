@@ -931,7 +931,7 @@ public:
     task<void> recover(std::exception_ptr& failure) {
         const auto index = statement_.connection_.slot();
         auto& slot = pool_.slot(index);
-        if (!slot.connected_ || !db_slot_reusable_after(failure) || pool_.leases_.closing() || slot.close_requested_) {
+        if (statement_.recovery_ == db_transaction_recovery::discard_lease || !slot.connected_ || !db_slot_reusable_after(failure) || pool_.leases_.closing() || slot.close_requested_) {
             co_return;
         }
         if (statement_.recovery_ == db_transaction_recovery::retire_lease) {

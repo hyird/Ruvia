@@ -647,6 +647,31 @@ TEST(Ruvia, redis_watched_transaction_joins_inflight_discard_before_classifying_
     });
 }
 
+TEST(Ruvia, redis_watch_foreign_stop_prevents_followup_writes_before_worker_dispatch) {
+    using namespace ruvia;
+    for (const bool queued : {false, true}) {
+        const auto commands = with_scripted_redis({"+OK\r\n"}, [queued](redis_client& client) -> task<void> {
+            stop_source stop;
+            const auto redis = client.executor().with_options({.stop_token_ = stop.token()});
+            auto transaction = redis.in_watched_transaction("k", [&stop, queued](redis_watch_session& tx) -> task<void> {
+                // Publish cancellation from outside this worker without giving
+                // its completion queue a turn before the next command.
+                std::thread sender([&stop] {
+                    stop.request_stop();
+                });
+                sender.join();
+                if (queued) {
+                    tx.queue().incr("k");
+                } else {
+                    (void)co_await tx.incr("k");
+                }
+            });
+            co_await expect_redis_error(std::move(transaction), backend_error_code::cancelled);
+        });
+        EXPECT_EQ(commands, (std::vector<std::vector<std::string>>{{"WATCH", "k"}}));
+    }
+}
+
 TEST(Ruvia, redis_watch_retry_observes_client_shutdown_with_an_override_token) {
     using namespace ruvia;
     using namespace std::chrono_literals;

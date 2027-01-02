@@ -93,6 +93,7 @@ enum class db_stream_step : std::uint8_t {
 };
 
 enum class db_transaction_recovery : std::uint8_t {
+    discard_lease,
     retire_lease,
     recover_at_savepoint,
     session_keep_alive,

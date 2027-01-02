@@ -179,7 +179,7 @@ TEST(RuviaHttpPrimitives, quic_varint_and_websocket_frame_primitives) {
     for (const auto& [val, len] : cases) {
         EXPECT_EQ(ruvia::quic_varint_size(val), len);
         for (std::size_t s = 0; s < len; ++s) {
-            EXPECT_EQ(ruvia::encode_quic_varint(std::span<std::byte>(buf).first(s), val).error(), ruvia::quic_varint_error::output_too_small);
+            EXPECT_EQ(ruvia::encode_quic_varint(std::span<std::byte>(buf).first(s), val), tl::unexpected(ruvia::quic_varint_error::output_too_small));
         }
         const auto enc = ruvia::encode_quic_varint(buf, val);
         ASSERT_TRUE(enc.has_value() && *enc == len);
@@ -189,7 +189,7 @@ TEST(RuviaHttpPrimitives, quic_varint_and_websocket_frame_primitives) {
         const auto dec = ruvia::decode_quic_varint(std::span<const std::byte>(buf).first(len));
         ASSERT_TRUE(dec.has_value() && dec->value_ == val && dec->encoded_bytes_ == len);
     }
-    EXPECT_EQ(ruvia::encode_quic_varint(buf, ruvia::quic_varint_max + 1).error(), ruvia::quic_varint_error::value_out_of_range);
+    EXPECT_EQ(ruvia::encode_quic_varint(buf, ruvia::quic_varint_max + 1), tl::unexpected(ruvia::quic_varint_error::value_out_of_range));
 
     std::array<std::byte, ruvia::websocket_max_frame_header_bytes> hdr{};
     constexpr auto binary = static_cast<std::uint8_t>(ruvia::websocket_frame_kind::binary);
@@ -272,11 +272,15 @@ TEST(RuviaHttpPrimitives, http_framing_syntax_connect_and_alt_svc_primitives) {
     // CONNECT & CONNECT-UDP invalid protocol version, segmented external body, and Trailer rejection.
     const auto bad_ver = static_cast<ruvia::http_protocol_version>(255);
     const std::array<ruvia::http_header_view, 3> cap_hdrs{{{"Connection", "Upgrade"}, {"Upgrade", "connect-udp"}, {"Capsule-Protocol", "?1"}}};
-    EXPECT_TRUE(ruvia::validate_http_connect_udp_request(bad_ver, {.authority_ = "example.test", .target_ = "/proxy", .headers_ = cap_hdrs}).error() == ruvia::http_connect_udp_error::invalid_request && ruvia::validate_http_connect_udp_response(bad_ver, ruvia::http_status::ok, {}).error() == ruvia::http_connect_udp_error::invalid_response && ruvia::prepare_http_connect_udp_response(ruvia::http_response{}, bad_ver).error() == ruvia::http_connect_udp_error::invalid_response);
+    EXPECT_EQ(ruvia::validate_http_connect_udp_request(bad_ver, {.authority_ = "example.test", .target_ = "/proxy", .headers_ = cap_hdrs}), tl::unexpected(ruvia::http_connect_udp_error::invalid_request));
+    EXPECT_EQ(ruvia::validate_http_connect_udp_response(bad_ver, ruvia::http_status::ok, {}), tl::unexpected(ruvia::http_connect_udp_error::invalid_response));
+    EXPECT_EQ(ruvia::prepare_http_connect_udp_response(ruvia::http_response{}, bad_ver), tl::unexpected(ruvia::http_connect_udp_error::invalid_response));
     ruvia::http_response mp_resp, trailer_resp;
     mp_resp.external_body({.length_ = 10, .payload_ = std::make_shared<int>(42)});
     trailer_resp.header("Trailer", "X-Checksum");
-    EXPECT_TRUE(ruvia::prepare_http1_connect_response_head(mp_resp, ruvia::http_protocol_version::http11).error() == ruvia::http_response_head_error::invalid_message && ruvia::prepare_http1_connect_udp_response(std::move(mp_resp)).error() == ruvia::http_connect_udp_error::invalid_response && ruvia::prepare_http1_connect_response_head(trailer_resp, ruvia::http_protocol_version::http11).error() == ruvia::http_response_head_error::invalid_message);
+    EXPECT_EQ(ruvia::prepare_http1_connect_response_head(mp_resp, ruvia::http_protocol_version::http11), tl::unexpected(ruvia::http_response_head_error::invalid_message));
+    EXPECT_EQ(ruvia::prepare_http1_connect_udp_response(std::move(mp_resp)), tl::unexpected(ruvia::http_connect_udp_error::invalid_response));
+    EXPECT_EQ(ruvia::prepare_http1_connect_response_head(trailer_resp, ruvia::http_protocol_version::http11), tl::unexpected(ruvia::http_response_head_error::invalid_message));
 
     // Alt-Svc RFC 7838 parsing, parameters, malformed skips, and clear.
     const auto absent = ruvia::parse_http_alt_svc(std::array{ruvia::http_header_view{"Content-Type", "text/plain"}});
@@ -367,7 +371,7 @@ TEST(RuviaHttpPrimitives, alt_svc_decodes_quoted_host_and_port_before_validation
     EXPECT_FALSE(ruvia::is_valid_http_response_field("Alt-Svc", value));
 
     const auto extended = R"(h3="[v1.)" + std::string(ruvia::max_http_header_bytes, 'x') + R"(a]:443")";
-    EXPECT_EQ(ruvia::http2_alternative_service_payload_size(1, {}, extended, 100000).value(), extended.size() + 2);
+    EXPECT_EQ(ruvia::http2_alternative_service_payload_size(1, {}, extended, 100000), extended.size() + 2);
 }
 
 TEST(RuviaHttpPrimitives, alt_svc_quotes_span_field_lines_without_promoting_clear) {

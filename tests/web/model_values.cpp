@@ -44,6 +44,8 @@ template <typename source>
 concept can_set_numbers = requires(number_views& item, source&& value) { item.set<"data">(std::forward<source>(value)); };
 template <typename source>
 concept can_set_pair = requires(number_views& item, source&& value) { item.set<"pair">(std::forward<source>(value)); };
+template <ruvia::fixed_string field, typename source>
+concept can_fallback_to = requires(const number_views& item, source&& value) { item.get_or<field>(std::forward<source>(value)); };
 template <typename model>
 concept can_ensure_numbers = requires(model& item) { item.template ensure<"data">(); };
 template <typename source>
@@ -56,6 +58,8 @@ concept can_insert_number_view = requires(ruvia::model_array<number_view>& a, so
 static_assert(can_set_numbers<std::vector<int>&> && can_set_numbers<const std::vector<int>&> && can_set_numbers<std::span<int>>);
 static_assert(!can_set_numbers<std::vector<int>> && !can_set_numbers<const std::vector<int>> && !can_set_numbers<std::array<int, 2>>);
 static_assert(can_set_pair<std::array<int, 2>&> && !can_set_pair<std::array<int, 2>> && !can_set_pair<std::vector<int>&>);
+static_assert(can_fallback_to<"data", std::span<int>> && !can_fallback_to<"data", std::vector<int>> && !can_fallback_to<"data", std::array<int, 2>>);
+static_assert(can_fallback_to<"pair", std::array<int, 2>&> && !can_fallback_to<"pair", std::vector<int>&>);
 static_assert(!can_ensure_numbers<number_views>);
 static_assert(!can_insert_number_view<std::vector<int>> && !can_insert_number_view<std::array<int, 2>>);
 
@@ -213,9 +217,12 @@ TEST(Ruvia, model_numeric_boundaries_syntax_overflow_and_nonfinite_emission) {
 
     narrow_nullable narrow;
     EXPECT_EQ(narrow.get_or<"value">(std::uint8_t{99}), 99U);
+    EXPECT_THROW((void)narrow.get_or<"value">(-1), std::out_of_range);
+    EXPECT_THROW((void)narrow.get_or<"value">(256), std::out_of_range);
     EXPECT_EQ(narrow.try_get<"value">(), nullptr);
     narrow.set<"value">(7);
     EXPECT_EQ(narrow.get_or<"value">(std::uint8_t{99}), 7U);
+    EXPECT_EQ(narrow.get_or<"value">(256), 7U);
     const auto reject_narrow = [&](auto v) {
         EXPECT_THROW(narrow.set<"value">(v), std::out_of_range);
         EXPECT_TRUE(narrow.get<"value">() == 7 && !narrow.is_null<"value">() && narrow.is_present<"value">());
@@ -323,6 +330,8 @@ TEST(Ruvia, model_span_fields_preserve_presence_and_borrowed_elements_across_cop
     const std::vector<int> numbers{-1};
     number_views source;
     EXPECT_EQ(source.try_get<"pair">(), nullptr);
+    EXPECT_EQ(source.get_or<"pair">(pair).data(), pair.data());
+    EXPECT_EQ(source.get_or<"data">(numbers).data(), numbers.data());
     EXPECT_THROW((void)source.get<"pair">(), std::logic_error);
     source.set<"pair">(pair).set<"data">(numbers);
     ruvia::validator checks;
@@ -784,7 +793,16 @@ TEST(Ruvia, model_recursive_moves_promote_children_and_reject_owned_ancestors) {
     auto& child = nullable.ensure<"children">().emplace_back().emplace();
     auto& descendant = child.ensure<"children">().emplace_back().emplace();
     EXPECT_THROW(descendant = std::move(nullable), std::invalid_argument);
+    auto& nested = child.ensure<"children">();
+    EXPECT_THROW(nested.emplace_back(std::move(nullable)), std::invalid_argument);
+    EXPECT_THROW(nested.emplace_back(std::in_place, std::move(nullable)), std::invalid_argument);
+    EXPECT_THROW(nested.push_back(std::move(nullable)), std::invalid_argument);
+    EXPECT_THROW(nested.resize(2, std::move(nullable)), std::invalid_argument);
     EXPECT_EQ(ruvia::to_json(nullable), R"({"children":[{"children":[{}]}]})");
+    nullable_node sibling;
+    sibling.ensure<"children">().emplace_back();
+    nested.push_back(std::move(sibling));
+    EXPECT_EQ(ruvia::to_json(nullable), R"({"children":[{"children":[{},{"children":[null]}]}]})");
 
     resource_map_node mroot;
     auto& mch = mroot.ensure<"children">();

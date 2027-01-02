@@ -504,7 +504,7 @@ public:
     detail::http_drain_state drain_;
     detail::http_stream_reset_budget reset_budget_;
     // Response streams can retire or finish out of order before a peer GOAWAY.
-    std::int64_t highest_final_response_id_{-1};
+    std::int64_t highest_response_id_{-1};
     bool request_ids_exhausted_{false};
     bool packet_input_{false};
     bool suppress_transport_callbacks_{false};

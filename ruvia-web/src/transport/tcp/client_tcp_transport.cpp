@@ -878,6 +878,7 @@ task<client_transport_result> client_tcp_transport::write_buffers(buffers_type b
                     remaining_buffers[remaining_count++] = piece;
                 }
             } else if (!would_block) {
+                counters_.sent_ += sync_written;
                 tls_close_ready_ = false;
                 auto result_value = finish(write_, timeout, sync_error, sync_written, client_transport_status::io_failed);
                 if (result_value.status_ == client_transport_status::eof) {

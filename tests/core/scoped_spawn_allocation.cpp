@@ -22,6 +22,7 @@
 #include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/pool_lease.h"
+#include "ruvia/process_signal.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task_combinators.h"
 #include "ruvia/task_group.h"
@@ -414,6 +415,27 @@ TEST(Ruvia, channel_receivers_keep_their_original_worker_during_allocation) {
     EXPECT_EQ(reply.first.worker().id(), owner.worker_.id());
     owner.stop_and_run();
     other.stop_and_run();
+}
+
+TEST(Ruvia, process_signal_watcher_keeps_original_worker_during_allocation) {
+    ruvia::test::handoff_worker owner;
+    auto endpoint = owner.worker_;
+    auto capture = std::make_shared<int>();
+    const std::weak_ptr<int> lifetime = capture;
+    {
+        const ruvia::worker_runner_guard runner(owner.attachment_);
+        const auto release = [&endpoint] {
+            endpoint = {};
+        };
+        before_allocation = release;
+        ruvia::process_signal_watcher watcher(endpoint, [held = std::move(capture)](int) {});
+        before_allocation = nullptr;
+        EXPECT_FALSE(endpoint.valid());
+        EXPECT_FALSE(lifetime.expired());
+        watcher.cancel();
+        EXPECT_TRUE(lifetime.expired());
+    }
+    owner.stop_and_run();
 }
 
 TEST(Ruvia, attached_worker_allows_nested_stop_registration_during_growth) {

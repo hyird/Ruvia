@@ -517,6 +517,21 @@ TEST_P(repository_live_test, macro_free_hosts_composite_save_and_typed_returning
 
 INSTANTIATE_TEST_SUITE_P(database, repository_live_test, ::testing::ValuesIn(test::database_drivers), test::database_driver_name);
 
+TEST(Ruvia, db_entity_moves_guard_the_entire_relation_tree) {
+    parent root;
+    root.set<"id">(1);
+    auto& descendant = root.ensure<"children">().emplace_back().ensure<"parent">();
+    descendant.set<"id">(2).ensure<"children">().emplace_back().set<"id">(3);
+    const auto before = root.clone();
+    ASSERT_THROW(descendant = std::move(root), std::invalid_argument);
+    EXPECT_EQ(root, before);
+
+    root = std::move(descendant);
+    EXPECT_EQ(root.get<"id">(), 2);
+    ASSERT_EQ(root.get<"children">().size(), 1U);
+    EXPECT_EQ(root.get<"children">().front().get<"id">(), 3);
+}
+
 TEST(Ruvia, db_entity_get_or_clones_relations_and_defaults) {
     child item;
     parent fallback;

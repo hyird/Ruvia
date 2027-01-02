@@ -249,7 +249,9 @@ TEST(Ruvia, http_connect_udp_handshake_authority_and_field_matrix) {
     ASSERT_TRUE(with_body);
     EXPECT_EQ(validate_http_connect_udp_request(*with_body), tl::unexpected(invalid_request));
     for (const auto target : {"https://example.test/.well-known/masque/udp/192.0.2.1/443/", "https://example.test/.well-known/masque/udp/192.0.2.1/443/?target=1"}) {
-        EXPECT_TRUE(validate_http_connect_udp_request(make_http_request("GET", target, h1_f, {}).value()).has_value());
+        const auto request = make_http_request("GET", target, h1_f, {});
+        ASSERT_TRUE(request) << target;
+        EXPECT_TRUE(validate_http_connect_udp_request(*request)) << target;
     }
 
     std::array auth_f{http_header_view{"Host", ""}, http_header_view{"Connection", "Upgrade"}, http_header_view{"Upgrade", "connect-udp"}};
@@ -344,8 +346,11 @@ TEST(Ruvia, http_connect_udp_handshake_authority_and_field_matrix) {
         const std::array ign{http_header_view{"Capsule-Protocol", val}};
         EXPECT_TRUE(validate_http_connect_udp_request(http2, h2("CONNECT", "connect-udp", "https", ign)).has_value() && validate_http_connect_udp_response(http2, http_status::ok, ign).has_value());
     }
-    const auto parsed_list = make_http_request("GET", "/.well-known/masque/udp/192.0.2.1/443/", list_req, {}).value();
-    EXPECT_TRUE(is_http_connect_udp_upgrade_request(parsed_list) && validate_http_connect_udp_request(parsed_list).has_value() && validate_http_connect_udp_response(http11, http_status::switching_protocols, list_resp).has_value());
+    const auto parsed_list = make_http_request("GET", "/.well-known/masque/udp/192.0.2.1/443/", list_req, {});
+    ASSERT_TRUE(parsed_list);
+    EXPECT_TRUE(is_http_connect_udp_upgrade_request(*parsed_list));
+    EXPECT_TRUE(validate_http_connect_udp_request(*parsed_list));
+    EXPECT_TRUE(validate_http_connect_udp_response(http11, http_status::switching_protocols, list_resp));
     for (const auto& [host, conn] : std::array<std::pair<std::string_view, std::string_view>, 3>{{{"example.test", ", Upgrade, Cache-Control, Accept"}, {"invalid@host:99999", "Upgrade"}, {"other.test", "Upgrade"}}}) {
         const std::array bad{http_header_view{"Host", host}, http_header_view{"Connection", conn}, http_header_view{"Upgrade", "connect-udp"}, cap_true[0]};
         EXPECT_FALSE(validate_http_connect_udp_request_to_send(http11, {.method_ = "GET", .authority_ = "example.test", .target_ = "/proxy", .headers_ = bad}).has_value());
@@ -650,8 +655,9 @@ TEST(Ruvia, http_udp_capsule_checks_payload_limit_when_context_id_completes) {
     constexpr auto open = http_stream_end::keep_open;
     // RFC 9000 §16 permits an eight-byte encoding even for Context ID zero.
     std::array<std::byte, 16> header{};
-    const auto size = encode_http_capsule_header(header, http_datagram_capsule_type, 8 + 65528).value();
-    const auto prefix = byte_view(header).first(size);
+    const auto size = encode_http_capsule_header(header, http_datagram_capsule_type, 8 + 65528);
+    ASSERT_TRUE(size);
+    const auto prefix = byte_view(header).first(*size);
     const auto context = as_bytes("\xc0\0\0\0\0\0\0\0"sv);
     http_capsule_decoder decoder;
     capture seen;
@@ -680,11 +686,11 @@ TEST(Ruvia, capsule_header_uses_minimal_widths_and_writes_atomically) {
     std::array<std::byte, 7> header{};
     header.fill(std::byte{0xaa});
     const auto before = header;
-    EXPECT_EQ(encode_http_capsule_header(std::span(header).first(5), 64, 16384).error(), http_capsule_codec_error::output_too_small);
+    EXPECT_EQ(encode_http_capsule_header(std::span(header).first(5), 64, 16384), tl::unexpected(http_capsule_codec_error::output_too_small));
     EXPECT_EQ(header, before);
-    EXPECT_EQ(encode_http_capsule_header(header, 64, std::uint64_t{1} << 62).error(), http_capsule_codec_error::value_out_of_range);
+    EXPECT_EQ(encode_http_capsule_header(header, 64, std::uint64_t{1} << 62), tl::unexpected(http_capsule_codec_error::value_out_of_range));
     EXPECT_EQ(header, before);
-    ASSERT_EQ(encode_http_capsule_header(header, 64, 16384).value(), 6U);
+    ASSERT_EQ(encode_http_capsule_header(header, 64, 16384), 6U);
     constexpr std::array expected{std::byte{0x40}, std::byte{0x40}, std::byte{0x80}, std::byte{0}, std::byte{0x40}, std::byte{0}, std::byte{0xaa}};
     EXPECT_EQ(header, expected);
 }

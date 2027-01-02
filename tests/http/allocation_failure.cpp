@@ -411,6 +411,30 @@ TEST(Ruvia, aliased_chunk_cookie_and_uri_encoders_preserve_input_on_bad_alloc) {
     }
 }
 
+TEST(Ruvia, incomplete_vary_cannot_select_a_cached_response_after_allocation_failure) {
+    const std::array fields{http_header_view{"Vary", "Origin"}, http_header_view{"Vary", "Accept, X-Long-Representation-Selector"}};
+    const std::array request{http_header_view{"Origin", "https://example.org"}};
+    for (std::size_t failure = 0;; ++failure) {
+        http_vary_spec vary;
+        try {
+            const allocation_scope scope(failure);
+            vary.update_headers(fields);
+        } catch (const std::bad_alloc&) {
+            EXPECT_TRUE(vary.is_wildcard());
+            EXPECT_TRUE(vary.field_names().empty());
+            vary.update("Accept");
+            EXPECT_FALSE(format_http_vary_cache_key(vary, request));
+            EXPECT_FALSE(http_vary_requests_match(vary, request, request));
+            vary.reset();
+            vary.update_headers(fields);
+            EXPECT_TRUE(http_vary_requests_match(vary, request, request));
+            continue;
+        }
+        EXPECT_EQ(format_http_vary_cache_key(vary, request), "accept:0\norigin:1:https://example.org\nx-long-representation-selector:0\n");
+        break;
+    }
+}
+
 TEST(Ruvia, cache_rewrite_and_freshening_preserve_headers_on_allocation_failure) {
     constexpr std::string_view expires = "Wed, 21 Oct 2015 07:28:00 GMT";
     http_response ttl_res;

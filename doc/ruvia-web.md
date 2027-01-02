@@ -2631,7 +2631,7 @@ response.set<"data">(names);
 const auto body = ruvia::to_json(response);  // {"data":["Ada","Lin"]}
 ```
 
-`set` 和模型容器的插入接口接受可隐式转换为目标 `span` 的连续存储左值或借用范围（如已构造的 `span`），拒绝临时 `vector` / `array`。固定长度字段可直接传入长度匹配的 `std::array` 左值。`.clone()`、移动和 `take` 只复制视图，不复制元素，也不会把其中的动态 JSON 转为拥有型。调用方必须保证数组、元素及其借用的数据在所有视图使用完之前有效，不能在此期间使存储重新分配。不要从临时容器自行构造 `span`，也不要借用同一模型内可能搬移的字段。若需要在源销毁后使用结果，先调用 `to_json` 或 `json_value::from` 保存序列化结果。
+`set`、`get_or` 的回退值、初值与默认值函数的返回值以及模型容器的插入接口只接受可隐式转换为目标 `span` 的连续存储左值或借用范围（如已构造的 `span`），拒绝临时 `vector` / `array`。原先传入临时容器的调用须改为传入寿命足够长的左值；固定长度字段可直接传入长度匹配的 `std::array` 左值。`.clone()`、移动和 `take` 只复制视图，不复制元素，也不会把其中的动态 JSON 转为拥有型。调用方必须保证数组、元素及其借用的数据在所有视图使用完之前有效，不能在此期间使存储重新分配。不要从临时容器自行构造 `span`，也不要借用同一模型内可能搬移的字段。若需要在源销毁后使用结果，先调用 `to_json` 或 `json_value::from` 保存序列化结果。
 
 <a id="api-model-containers-h"></a>
 
@@ -2743,7 +2743,7 @@ struct signup final : ruvia::model_base<signup,
 - **常量与函数默认值/初值**：`RUVIA_DEFAULT_VALUE("ok")` / `RUVIA_DEFAULT_FN(fn)`（以及 `RUVIA_DEFAULT(expr)`）在解析时补齐缺失字段；`RUVIA_INITIAL_VALUE(3U)` / `RUVIA_INITIAL_FN(fn)`（以及 `RUVIA_INITIAL(expr)`）在默认构造时提供初值。`*_VALUE` 支持标量、枚举、`nullptr` 和字符串字面量，无 lambda 唯一类型问题，适用于多个翻译单元共用的模型头。
 - **解析顺序**：JSON 文本、动态 JSON 提取、表单与请求字段都先检查完整输入的语法、配额、字段类型、重复、未知字段策略和必填结构。任一处失败，连已经读完的子模型也不会调用默认值函数或业务校验器。通过后，先对缺席字段各补一次默认值，再执行字段和模型级规则；显式 `null` 不回填，默认值不标脏。默认值函数返回的模型按现有对象校验，不递归生成更多默认值。`validate_model` 只检查现有对象，不补默认值；若子树缺少保证可读的字段，跳过依赖该子树的模型级校验器。
 - **线面字段名**：`RUVIA_REQUIRED_FIELD_NAME(wire_name, field, type, ...)` 与 `RUVIA_OPTIONAL_FIELD_NAME(wire_name, field, type, ...)` 分别声明必填、可选字段，并显式指定线面名（`field_wire_name`）。
-- **取值**：必填、可选和可空字段的读取规则相同。缺失或为 null 时 `get<"f">()`、`take<"f">()` 抛 `std::logic_error`，`try_get` 返回空指针，`try_take` 返回 `std::nullopt`，`get_or` 用回退值。
+- **取值**：必填、可选和可空字段的读取规则相同。缺失或为 null 时 `get<"f">()`、`take<"f">()` 抛 `std::logic_error`，`try_get` 返回空指针，`try_take` 返回 `std::nullopt`，`get_or` 用回退值。`get_or` 仅在需要回退时转换参数；数值转换遵循 `set` 的范围检查，越界抛 `std::out_of_range`。请传入类型匹配且可表示的回退值，不要依赖隐式截断。
 
   - 其余成员：`.clone()`、事务性移动（自包含移动抛 `std::invalid_argument`）、`operator==`（只读 `span` 按元素比较）、`is_present<"f">()`、`is_null<"f">()`、`has_value<"f">()`、`set<"f">(v)`、`set_null<"f">()` / `set<"f">(nullptr)`（编译期要求 `RUVIA_NULLABLE`；`json_object` 非可空字段设置 JSON `null` 同步抛 `std::invalid_argument`，而通用 `json_value` 字段本身可承载任意 JSON 节点故允许持有 JSON `null` 令牌）、`ensure<"f">()`（编译期禁止用于 `json_value`、动态 JSON 视图、只读 `span` 和投影视图字段）、`reset<"f">()`（编译期仅限 `!required` 可选字段）。
   - **脏追踪（Dirty Tracking）**：`model_base` 内建按字段位图脏追踪，供 ORM 增量 `UPDATE` 与业务侧变更检测共用：`is_dirty() const noexcept`、`is_dirty<"f">() const noexcept`、`mark_dirty<"f">() & noexcept`、`clear_dirty() & noexcept`、`clear_dirty<"f">() & noexcept`。`set<"f">`、`set_null<"f">`、`ensure<"f">` 与 `reset<"f">` 会将对应字段标脏；数据库水合完成后清除脏位。
@@ -3123,9 +3123,9 @@ auto res = app.dispatch(
 
 源码：[`cookie_signing.h`](../ruvia-web/include/ruvia/cookie_signing.h)
 
-- `cookie_signature_size`：签名 Cookie 的无填充 Base64URL(HMAC-SHA256) 字符宽度（43 字节，严格符合 RFC 6265 Cookie 字符集）
+- `cookie_signature_size`：签名 Cookie 的无填充 Base64URL(HMAC-SHA256) 字符宽度（43 字节，符合 [RFC 10025 §4.1.1](https://www.rfc-editor.org/rfc/rfc10025.html#section-4.1.1) 的 `cookie-octet` 语法）
 - `write_cookie_signature`：计算带长度分帧的 `(name, value)` HMAC-SHA256 签名并写入 43 字节 `output`（绑定 Cookie 名防跨名替换）。`secret` 长度小于 [`min_hmac_sha256_secret_bytes`](#api-crypto-h)（32 字节）或超过 `hmac_max_input_size`、`name` 非合法 Cookie token，或分帧签名输入（`4 + name.size() + value.size()`）超过 `hmac_max_input_size` 时**同步抛 `std::invalid_argument`**；OpenSSL 失败抛 `std::runtime_error`
-- `sign_cookie_value`：生成绑定 Cookie `name` 的 `"<value>.<signature>"` 签名字符串：**本函数只做 HMAC 签名拼接，不校验 RFC 6265 Cookie `value` 字符语法或 4096 字节上限**（该校验归属 HTTP 层 `set_cookie_plan` / `set_cookie`）；本地参数违约同步抛 `std::invalid_argument`，OpenSSL 失败抛 `std::runtime_error`
+- `sign_cookie_value`：生成绑定 Cookie `name` 的 `"<value>.<signature>"` 签名字符串：**本函数只做 HMAC 签名拼接，不校验 `cookie-value` 语法或名称与签名后值合计 4096 字节的上限**（由 HTTP 层 `set_cookie_plan` / `set_cookie` 校验，见 [RFC 10025 §5.6](https://www.rfc-editor.org/rfc/rfc10025.html#section-5.6)）；本地参数违约同步抛 `std::invalid_argument`，OpenSSL 失败抛 `std::runtime_error`
 - `verify_signed_cookie_value`：常量时间验证 `"<value>.<signature>"`：优先用 `secret` 验证；若不匹配且 `previous_secret` 非空，再以 `previous_secret` 验证以支持零停机密钥轮换。`secret`（或非空 `previous_secret`）小于 `min_hmac_sha256_secret_bytes` / 超过 `hmac_max_input_size` 或 `name` 非合法 token（或超 64 KiB）**同步抛 `std::invalid_argument`**；对不可信 `signed_value` 施加 `max_http_header_bytes`（64 KiB）上界，为空、超界、无 `.` 分隔或签名不匹配均返回 `std::nullopt`（`borrowed_text` 编译期拒绝临时拥有型字符串）
 
 <a id="web-data"></a>

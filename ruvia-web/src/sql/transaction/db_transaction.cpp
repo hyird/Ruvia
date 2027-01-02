@@ -3,7 +3,6 @@
 #include <cstddef>
 #include <exception>
 #include <memory>
-#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -168,10 +167,9 @@ task<void> db_transaction::execute_in_savepoint(
         try {
             co_await state.recover_savepoint(name);
             recovered = true;
-        } catch (const std::bad_alloc&) {
-            report_unhandled_failure("recovering database savepoint", std::current_exception());
         } catch (...) {
-            // Preserve the callback or RELEASE failure, not the recovery error.
+            // Preserve the callback or RELEASE failure for the caller.
+            report_unhandled_failure("recovering database savepoint", std::current_exception());
         }
         if (!recovered && state.operation_.active()) {
             co_await state.retire_after_savepoint_failure(borrow, failure);

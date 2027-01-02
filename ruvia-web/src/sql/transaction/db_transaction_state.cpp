@@ -282,7 +282,11 @@ task<result_type> detail::db_transaction_state::statement_task(db_transaction_st
     const auto* savepoint_scope = recovering_savepoint ? nullptr : state.active_savepoint_scope_;
     auto linked = admit_transaction_operation(savepoint_scope, operation, std::move(options), recovering_savepoint);
     auto& lease_value = operation.lease();
-    auto transaction = transaction_statement(state, lease_value, sp_op == savepoint_op::none);
+    // A failed ROLLBACK TO or RELEASE during cleanup is terminal. Even an
+    // idle server status cannot return this connection to the next borrower.
+    auto transaction = recovering_savepoint
+        ? detail::db_transaction_statement(lease_value.connection_, detail::db_transaction_recovery::discard_lease, nullptr, lease_value.committed_writes_)
+        : transaction_statement(state, lease_value, sp_op == savepoint_op::none);
     std::optional<std::conditional_t<std::is_void_v<result_type>, bool, result_type>> result;
     std::exception_ptr failure;
     try {
@@ -291,7 +295,7 @@ task<result_type> detail::db_transaction_state::statement_task(db_transaction_st
             std::optional<operation_options> savepoint_budget;
             if (sp_op != savepoint_op::none) {
                 driver = detail::db_pool_driver(lease_value.connection_.pool());
-                if (driver == db_driver::mariadb && (sp_op == savepoint_op::create || transaction.recovery_ == detail::db_transaction_recovery::recover_at_savepoint)) {
+                if (driver == db_driver::mariadb && (sp_op == savepoint_op::create || !lease_value.savepoints_.empty())) {
                     if (std::ranges::any_of(savepoint_name, [](unsigned char ch) {
                         return ch >= 0x80;
                     })) {

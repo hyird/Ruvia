@@ -100,7 +100,8 @@ void runtime_ops_routes(ruvia::routes& r) {
 ruvia::listen_config build_listener(const example::environment& env, std::uint16_t http_port) {
     auto primary = env.identity("RUVIA_TLS_CERT", "RUVIA_TLS_KEY");
     auto sni = env.identity("RUVIA_SNI_CERT", "RUVIA_SNI_KEY");
-    const auto host = env.get("RUVIA_SNI_HOST");
+    // A later getenv call can invalidate a borrowed process setting.
+    std::optional<std::string> host(env.get("RUVIA_SNI_HOST"));
     auto client_ca = env.path("RUVIA_TLS_CLIENT_CA");
     const bool require_client = env.get<bool>("RUVIA_REQUIRE_CLIENT_CERT").value_or(false);
     const bool redirect = env.get<bool>("RUVIA_AUTO_HTTPS").value_or(false);
@@ -123,7 +124,7 @@ ruvia::listen_config build_listener(const example::environment& env, std::uint16
     }
     ruvia::tls_fixed_identities identities{.primary_ = {.identity_ = std::move(*primary)}};
     if (sni) {
-        identities.sni_.push_back({.host_ = std::string(*host), .identity_ = {.identity_ = std::move(*sni)}});
+        identities.sni_.push_back({.host_ = std::move(*host), .identity_ = {.identity_ = std::move(*sni)}});
     }
     ruvia::https_service https{
         .port_ = https_port.value_or(8443),
