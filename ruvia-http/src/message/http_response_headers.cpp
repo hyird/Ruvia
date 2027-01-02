@@ -208,6 +208,7 @@ template <typename headers_type>
     };
     bool quoted = false;
     bool generated_empty = false;
+    bool accepts_parameters = false;
     std::size_t lines = 0;
     for (const auto& header : headers) {
         if (!http_ascii_equals_ignore_case(header.name(), name)) {
@@ -215,7 +216,8 @@ template <typename headers_type>
         }
         ++lines;
         const auto role = header.forwarded() ? http_field_list_role::recipient : http_field_list_role::sender;
-        if (!quoted && header.value().empty() && role == http_field_list_role::sender) {
+        const auto line = header.value();
+        if (!quoted && line.empty() && role == http_field_list_role::sender) {
             generated_empty = true;
             continue;
         }
@@ -237,14 +239,20 @@ template <typename headers_type>
                 parameters.clear();
                 require_challenge = false;
                 if (size == member.size()) {
+                    // RFC 9110 §§5.6.1.2, 11.3: a received #auth-param can
+                    // start with an empty element. The list scanner trimmed
+                    // the required SP after the scheme; check the original line.
+                    const auto end = static_cast<std::size_t>(member.data() - line.data()) + size;
+                    accepts_parameters = role == http_field_list_role::recipient && line.substr(end).starts_with(' ');
                     return true;
                 }
                 member.remove_prefix(member.find_first_not_of(' ', size));
                 if (is_valid_http_token68(member)) {
+                    accepts_parameters = false;
                     return true;
                 }
-            } else if (parameters.size() == 0) {
-                // Neither a bare scheme nor token68 can take more parameters.
+                accepts_parameters = true;
+            } else if (!accepts_parameters) {
                 return false;
             }
             const auto parameter = http_auth_param_name(member, role);
@@ -254,7 +262,7 @@ template <typename headers_type>
             parameters.append(parameter);
             return true;
         };
-        if (!visit_http_list_line(header.value(), quoted, accept, role)) {
+        if (!visit_http_list_line(line, quoted, accept, role)) {
             return false;
         }
     }

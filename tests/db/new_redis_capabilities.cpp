@@ -20,6 +20,7 @@
 #include "ruvia/redis_entity.h"
 #include "ruvia/redis_executor.h"
 #include "ruvia/redis_repository.h"
+#include "ruvia/redis_session.h"
 #include "worker_task_fixture.h"
 
 namespace new_redis_capabilities_test {
@@ -112,6 +113,17 @@ TEST(NewRedisCapabilities, IncrWithExpireRejectsMalformedCounterReplies) {
         for (int i = 0; i < 3; ++i) {
             co_await expect_redis_error(redis_incr_with_expire(redis, key, 30s), backend_error_code::protocol_error);
         }
+    });
+}
+
+TEST(NewRedisCapabilities, SessionMutationRejectsInvalidCounts) {
+    (void)with_scripted_redis({":2\r\n", ":-1\r\n", ":2\r\n", ":0\r\n"}, [](redis_client& ready) -> task<void> {
+        const auto store = make_redis_session_store(ready.executor());
+        const std::string first(48, 'a'), second(48, 'b');
+        co_await expect_redis_error(store->rotate(first, second, "payload", 30s), backend_error_code::protocol_error);
+        co_await expect_redis_error(store->destroy(first), backend_error_code::protocol_error);
+        co_await expect_redis_error(store->destroy(first), backend_error_code::protocol_error);
+        EXPECT_FALSE(co_await store->destroy(first));
     });
 }
 

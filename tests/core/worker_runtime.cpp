@@ -28,6 +28,7 @@
 #include "core/handoff_fixture.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/move_only_function.h"
+#include "ruvia/task_combinators.h"
 #include "ruvia/worker_pool.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
@@ -226,6 +227,25 @@ TEST(Ruvia, worker_runtime_reentrant_hook_control_and_cold_drain_contracts) {
         runtime.join();
         EXPECT_TRUE(shutdowns == 1 && comp_ok && shut_ok && self_join_err && lifetime.expired() && runtime.state() == state::stopped);
     }
+}
+
+TEST(Ruvia, worker_runtime_shutdown_rejects_blocking_waits_after_detach) {
+    ruvia::worker_runtime peer;
+    const auto answer = []() -> ruvia::task<int> {
+        co_return 42;
+    };
+    auto root = peer.worker().submit(answer()).take_value();
+    ruvia::worker_runtime runtime;
+    bool shutdown = false;
+    runtime.configure({.shutdown_ = [&shutdown, &root, &answer]() noexcept {
+        shutdown = true;
+        EXPECT_THROW((void)root.wait_for(std::chrono::milliseconds(1)), std::logic_error);
+        EXPECT_THROW((void)ruvia::sync_wait(answer()), std::logic_error);
+    }});
+    runtime.join();
+    EXPECT_TRUE(shutdown);
+    peer.join();
+    EXPECT_EQ(std::move(root).take_value(), 42);
 }
 
 TEST(Ruvia, worker_runtime_early_finalize_waits_for_loop_retirement) {

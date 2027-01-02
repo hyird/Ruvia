@@ -182,7 +182,7 @@ public:
             const auto declared = services.io().body_state().content_length_;
             const bool declared_too_large = declared.has_value() && *declared > static_cast<std::uint64_t>(*limit);
             const bool buffered_too_large = services.io().wire_request_body() == nullptr && !stream.tunnel_requested() && request.body_bytes().size() > *limit;
-            if (declared_too_large || buffered_too_large) {
+            if (declared_too_large || buffered_too_large || context_access::request_body_stream(base_context).exceeds_limit(*limit)) {
                 services.disable_response_coding();
                 auto pending_response = respond_http_request_rejection(table, request, http_request_rejection::error(make_http_protocol_error(http_request_body_failure::too_large)), services);
                 context_access::set_response(base_context, co_await std::move(pending_response));

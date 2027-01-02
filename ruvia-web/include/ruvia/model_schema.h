@@ -1856,6 +1856,7 @@ public:
     }
 
     template <fixed_string field>
+        requires(is_extension_name<field> || is_field_name<field>)
     [[nodiscard]] bool is_present() const noexcept {
         if constexpr (is_extension_name<field>) {
             return extensions_.template slot_by_name<field>().is_present();

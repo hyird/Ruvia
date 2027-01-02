@@ -45,6 +45,10 @@ class worker_dispatcher;
 class worker_loop_gate;
 class worker_shutdown_registry;
 
+// Owner identity includes the terminal shutdown hook, when the detached
+// endpoint can no longer be returned by worker_ref::current().
+[[nodiscard]] const worker_dispatcher* current_worker_dispatcher() noexcept;
+
 // Non-owning singly-linked FIFO over address-stable nodes linked through
 // `next_member` (a `node_type*` data member). The caller serializes access
 // and keeps nodes alive until it removes them.

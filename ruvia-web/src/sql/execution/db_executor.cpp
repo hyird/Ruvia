@@ -91,7 +91,9 @@ auto start_cached_query(detail::db_query_step& step, detail::db_query_backend ba
 }  // namespace
 
 bool is_retryable_db_error(const db_error& error) noexcept {
-    return error.kind() == db_error_kind::serialization_failure || error.kind() == db_error_kind::deadlock_detected;
+    // A lost connection may still carry the last statement's SQLSTATE.
+    return error.code() == backend_error_code::command_failed &&
+        (error.kind() == db_error_kind::serialization_failure || error.kind() == db_error_kind::deadlock_detected);
 }
 
 db_executor::db_executor(detail::db_pool_ref_type client, ::ruvia::capability_scope& capability_scope, request_io_metrics* io_metrics, detail::db_query_cache_state* cache, db_statement_policy statement_policy) noexcept :

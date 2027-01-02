@@ -272,7 +272,6 @@ TEST(Ruvia, multipart_parser_eof_close_and_incomplete_bodies) {
 
     constexpr std::string_view truncated = "--BOUNDARY\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nmissing close";
     expect_both_fail(truncated, make_options("BOUNDARY"), http_status::bad_request, "incomplete multipart body");
-    EXPECT_THROW((void)parse_multipart_body(truncated, make_options("BOUNDARY")).value(), tl::bad_expected_access<multipart_parse_error>);
 }
 
 TEST(Ruvia, multipart_disposition_quoting_case_utf8_and_filename_star) {

@@ -254,7 +254,7 @@ task<std::optional<redis_pubsub_event>> redis_subscription_connection::read(oper
     // A rejected command (for example a denied channel) leaves the stream in
     // step: nothing was subscribed, and later pushes still parse.
     if (current_reply_.is_error()) {
-        throw redis_error(backend_error_code::command_failed, current_reply_.error());
+        throw redis_server_error(current_reply_.error());
     }
     try {
         co_return decode_redis_pubsub_event(current_reply_);

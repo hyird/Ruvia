@@ -1074,7 +1074,16 @@ TEST(Ruvia, http3_client_stream_admission_timeout_preserves_active_tunnel) {
                     co_return;
                 }
                 auto& tunnel = *opened.tunnel();
-                auto waiting = co_await client.get("/waiting").configure({.timeouts_ = {.acquire_ = 100ms}}).send();
+                // No stream ID yet: the queued producer and response must
+                // both observe the admission timeout, not a generic stop.
+                auto upload = unwrap_client(co_await client.post("/waiting").configure({.timeouts_ = {.acquire_ = 100ms}}).upload());
+                const auto written = co_await upload.body().write("pending");
+                EXPECT_FALSE(written);
+                if (!written) {
+                    EXPECT_EQ(written.error().code(), std::errc::timed_out);
+                    EXPECT_FALSE(written.error().request_written());
+                }
+                auto waiting = co_await upload.response();
                 EXPECT_FALSE(waiting);
                 if (!waiting) {
                     EXPECT_EQ(waiting.error().code(), std::errc::timed_out);

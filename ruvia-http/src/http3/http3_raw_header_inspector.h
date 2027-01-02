@@ -174,6 +174,7 @@ public:
         std::size_t deferred_bytes_{0};
         std::size_t trailing_bytes_{0};
         std::optional<http_origin_advertisement> origin_;
+        std::vector<std::int64_t> resumed_interims_;
     };
 
     void extend_client_stream_limit(std::uint64_t limit) noexcept {
@@ -258,6 +259,10 @@ private:
         bool blocked_{false};
         bool blocked_fin_{false};
         bool read_aborted_{false};
+
+        [[nodiscard]] bool awaiting_final_headers() const noexcept {
+            return phase_ == section_phase::head && wire_phase_ == wire_phase::heads && !blocked_ && !rejected_ && !read_aborted_ && !frame_scanner_.partial_frame();
+        }
     };
 
     [[nodiscard]] nghttp3_qpack_decoder* ensure_decoder();
@@ -293,12 +298,12 @@ private:
     };
     void inspect_settings(std::span<const std::byte> payload, bool ended) noexcept;
     void inspect_origin(std::span<const std::byte> bytes, bool ended, stream_input& input);
-    void feed_qpack_encoder(std::span<const std::byte> payload);
+    void feed_qpack_encoder(std::span<const std::byte> payload, stream_input& input);
     void observe_field(bidi_stream_state& stream, http_field_observation_phase phase, std::string_view name = {}, std::string_view value = {}) const noexcept;
     void check_raw_qpack_field(bidi_stream_state& stream, std::string_view name, rcbuf_owner value_buffer) noexcept;
     [[nodiscard]] bool decode_qpack_span(bidi_stream_state& stream, std::span<const std::byte> input, bool fin, std::size_t& consumed);
     void inspect_qpack_headers(bidi_stream_state& stream, std::span<const std::byte> bytes, bool frame_ended);
-    void drain_blocked_streams();
+    void drain_blocked_streams(stream_input& input);
     void clear_blocked(bidi_stream_state& stream) noexcept;
 
     http_connection_role role_;

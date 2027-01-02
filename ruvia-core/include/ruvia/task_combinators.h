@@ -359,7 +359,7 @@ template <typename fn_type>
     requires std::invocable<fn_type&, worker_ref>
 [[nodiscard]] auto sync_wait(fn_type&& fn, worker_pool_options options = {}) -> typename std::invoke_result_t<fn_type&, worker_ref>::value_type {
     using result_type = typename std::invoke_result_t<fn_type&, worker_ref>::value_type;
-    if (worker_ref::current().valid()) {
+    if (detail::current_worker_dispatcher()) {
         throw std::logic_error("sync_wait cannot block a worker thread");
     }
     if (detail::is_null_callable(fn)) {

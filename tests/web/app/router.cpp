@@ -904,6 +904,7 @@ ruvia::task<void> run_rejections_and_ignored_upgrade(asio::io_context& io, const
             co_return ruvia::response::text("ok");
         });
         r.post("/small", &read_body_text_handler, ruvia::body_limit{8});
+        r.post("/prefetched", &read_body_text_handler, ruvia::body_limit{4});
         r.post("/ignore-oversized", [&](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
             while (!h2_body_ready) {
                 co_await h2_body_sent.wait();
@@ -931,10 +932,16 @@ ruvia::task<void> run_rejections_and_ignored_upgrade(asio::io_context& io, const
     co_await with_h1_server(
         io,
         loop,
-        {.request_stream_ = [&](ruvia::request_stream& s) {
-        return s.request().path() == "/ping" ? limited_routes.dispatch(s) : routes.dispatch(s);
+        {.request_stream_ = [&](ruvia::request_stream& s) -> ruvia::task<void> {
+        if (s.request().path() == "/prefetched") {
+            (void)co_await s.body().read_text();
+        }
+        auto& selected = s.request().path() == "/ping" ? limited_routes : routes;
+        co_await selected.dispatch(s);
     }},
         cfg, [&](ruvia::http_client&, asio::ip::tcp::endpoint ep, ruvia::http_server&) -> ruvia::task<void> {
+        const auto exact = co_await raw_tcp_exchange(io, ep, "POST /prefetched HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nabcd\r\n0\r\n\r\n");
+        EXPECT_TRUE(exact.starts_with("HTTP/1.1 200 ") && exact.ends_with("\r\n\r\nabcd")) << exact;
         EXPECT_TRUE((co_await raw_tcp_exchange(io, ep, "GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")).starts_with("HTTP/1.1 200 "));
         struct rc final {
             std::string_view head_, tail_, st_, extra_;
@@ -942,6 +949,7 @@ ruvia::task<void> run_rejections_and_ignored_upgrade(asio::io_context& io, const
         for (const auto ae : {"identity;q=0", "gzip, identity;q=0"}) {
             for (const auto& tc : std::array{
                      rc{"POST /small HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: ", "\r\nContent-Length: 20\r\nConnection: close\r\n\r\n", "HTTP/1.1 413 ", ""},
+                     rc{"POST /prefetched HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: ", "\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nabcde\r\n0\r\n\r\n", "HTTP/1.1 413 ", ""},
                      rc{"GET /ping HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: ", "\r\nConnection: close\r\n\r\n", "HTTP/1.1 429 ", ""},
                      rc{"GET /ws HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: ", "\r\nConnection: close\r\n\r\n", "HTTP/1.1 400 ", ""},
                      rc{"GET /ws HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: ", "\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 12\r\n\r\n", "HTTP/1.1 400 ", "Sec-WebSocket-Version: 13\r\n"},

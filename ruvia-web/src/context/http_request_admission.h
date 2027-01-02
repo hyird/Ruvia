@@ -39,7 +39,6 @@ class http_request_admission;
 // target-origin check: the parent request already passed both).
 struct http_request_admission_policy final {
     std::optional<std::size_t> max_stream_body_bytes_{};
-    std::size_t max_buffered_body_bytes_{};
     bool apply_rate_limit_{true};
     // RFC 9110 §7.4: answer 421 when the connection cannot carry the target
     // (plan_http_target_origin against the services' transport facts).

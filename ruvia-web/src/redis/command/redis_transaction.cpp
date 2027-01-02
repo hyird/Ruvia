@@ -133,7 +133,7 @@ public:
             co_return std::nullopt;
         }
         if (reply.value_.is_error()) {
-            throw redis_error(backend_error_code::command_failed, reply.value_.error());
+            throw redis_server_error(reply.value_.error());
         }
         outcome_ = watched_tx_outcome::committed;
         co_return std::move(reply.value_).take_array();
@@ -298,7 +298,7 @@ task<bool> redis_pool::execute_watched_transaction(
                     slots_.throw_if_aborted(slot);
                     if (watch_reply->is_error()) {
                         connection_tainted = false;
-                        throw redis_error(backend_error_code::command_failed, watch_reply->error());
+                        throw redis_server_error(watch_reply->error());
                     }
                     decode_redis_ok(std::move(*watch_reply));
                     connection_tainted = false;

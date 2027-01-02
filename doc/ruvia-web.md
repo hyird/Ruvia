@@ -950,6 +950,7 @@ inline void user_routes(ruvia::routes& r) {
 - **独立路由引擎**：显式拥有、worker 本地，不依赖 `application`。公有继承 `dispatch_configuration<router>`，与其他四大宿主一致，**唯一经 `.routes(fn)` 装配路由并经 `.clear_routes()` 清空**，共享同一 `compiled_route_plan` 路由编译与分发引擎（参数、HEAD 回退、OPTIONS/405/501、single-shot 中间件、限流、错误处理、URL 生成、缓冲子请求）。
 - **线程模型**：在所属 worker 上配置并 `freeze()`，再在同一 worker 的 `request_stream` 回调中 `co_await dispatch(stream)`。处理器、控制器与中间件实例属于本 router，并发请求只在该 worker 上交错；每个 worker 一个 router，不跨 worker 共享可变处理器。
 - **寿命**：router 保留其 worker；配置、封存以及最后一个所有者的析构都在该 worker 上执行。处理器捕获的引用须覆盖全部分发。分发任务保留已封存状态，router 门面不必长于该任务，但请求必须长于它。
+- **正文上限**：`dispatch(stream)` 接管前已读取的原始字节和已解码字节分别计入对应上限。已超限时直接按 `413` 处理；后续读取沿用收紧后的上限，不重置计数。
 - **不可复制、不可移动**：拷贝/移动构造与赋值全部 `= delete`，按地址固定持有。
 
 ```cpp
@@ -2102,7 +2103,7 @@ ruvia::app().install(ruvia::use_http_client({
 
 - **注册与清除**：`use_http_client(http_client_config)`、`use_http_client_worker(http_client_worker_config)` 和 `clear_http_clients()` 返回 `http_client_installer`，用于所有 `capability_host` 宿主（`application`、`http_server`、`http_server_group`、`test_app`）或独立 `worker_capability_catalog` 的 `install()`。`http_client_config` 是全拥有型结构体，可直接按值构造与传递。
 - **期限分层**：`acquire_timeout_` 只限制连接或流的准入等待，不截断新连接的 DNS、TCP/QUIC 拨号与 TLS 握手。建连用 `connect_timeout_`，写出用 `write_timeout_`，读取无活动用 `read_timeout_`；各阶段都受 `request_timeout_` 整体约束。`http_client_phase_timeouts` 逐请求收紧相应上限，`operation_options::timeout_` 收紧整体期限；不改变宿主取消。禁用配置上限须在 origin 配置中显式设为 `nullopt`。
-- **多路复用准入**：HTTP/2、HTTP/3 等待对端开放流槽时，准入超时只结束等待中的请求，不关闭同一连接上已在工作的流。
+- **多路复用准入**：HTTP/2、HTTP/3 等待对端开放流槽时，准入超时只结束等待中的请求，不关闭同一连接上已在工作的流。HTTP/3 上传在等待流槽时超时，排队中的写入和响应等待均返回 `timed_out`。
 - **慢速上传**：最终响应头到达前，请求内容的写出进展同样重启读无活动预算。HTTP/2、HTTP/3 按当前流的写入进展续期，其他流的收发不能延长本流的写入期限。
 - **隧道空闲**：已接受的 CONNECT / Upgrade 隧道不再受 `read_timeout_` 约束，改用 `http_client_tunnel_config::idle_timeout_`。
 - **SSRF 策略**：`address_validator_` 校验每个实际数值候选（含替代服务端点），被拒的候选不会拨号；与重定向 origin 策略分开配置。
@@ -2765,7 +2766,7 @@ struct signup final : ruvia::model_base<signup,
 - `to_json`、`append_json`：序列化任意 `model_field_type`（模型、`tagged_variant`、标量、富值类型、`model_array`、`model_boxed_array`、只读 `span`、`model_map`、动态 JSON 令牌及视图）以及下文 `project_as` 返回的投影包装；未赋值必填字段抛 `std::logic_error`，未映射 `RUVIA_ENUM` 或越界年份 `civil_date` / `utc_*` 抛 `std::invalid_argument`
 - `parse_json`：拥有型解析：本地 `options.limits_` 含 `0` 配额同步抛 `std::invalid_argument`；否则返回 `tl::expected<T, model_parse_error>`（未知字段拒绝模式收集对象内**全部**未知字段路径；遇到 JSON 语法错误或耗尽解析预算时返回 `invalid_format` 且不返回中途结构诊断）
 - `from_json`：从 `json_value`、`json_object` 或其视图解析任意满足 `model_input_field<T>` 的拥有型值（标量、容器、`RUVIA_MODEL`、`tagged_variant` 等）。单参重载完整继承令牌的剩余解析预算与 `coerce_scalars_` 等解析选项；双参重载同步校验 `options.limits_`（`0` 配额抛 `std::invalid_argument`）并与剩余预算按**只紧不松（`min` / `||`）**合并
-- `project_fields`：按同名字段将源 `RUVIA_MODEL`（含 SQL/Redis 实体）拷贝或移动投影为目标 `RUVIA_MODEL`（目标非可空必填字段在源端缺失或为 `null` 时按编译期/运行期契约拒绝）
+- `project_fields`：按同名字段将源 `RUVIA_MODEL`（含 SQL/Redis 实体）拷贝或移动投影为目标 `RUVIA_MODEL`。源模型未声明的可选字段使用目标默认值。目标非可空必填字段在源端未声明、未赋值或为 `null` 时，按编译期或运行期契约拒绝。
 - `apply_patch`：事务性补丁应用：仅将 `patch` 中 `is_present<"f">() == true` 的同名字段应用到 `target`（自动跳过标记为 `RUVIA_READ_ONLY` 或生成列的字段，且不把 `patch` 缺席字段的 `RUVIA_DEFAULT` / `RUVIA_INITIAL` 默认值覆盖到 `target`）；目标字段随之更新并标脏，便于直接用于 ORM 局部 `UPDATE`
 - `project_as`：返回 `model_projection_view<Target, Source>`（左值或 `span`，零拷贝借用）或 `model_projection<Target, Source>`（右值，拥有源数据，支持单个模型或 `model_array<M>`），两者均满足 `json_serializable`，可直接传入 `ruvia::response::json(ruvia::project_as<user_out>(rows))` 实现按视图模型白名单筛选字段的 JSON 输出（删除 `const Source&&` 重载）
 - `json_model_codec<T>`（`model_field_type<T>`）：支持序列化；仅 `model_input_field<T>` 支持解析。仅供输出的视图（如 `model_string_view`、只读 `span`、动态 JSON 视图与 `model_projection_view`）以及递归含有它们的模型、容器或 `tagged_variant` 不能作为 `parse_json`、`from_json`、`get<T>` / `get_coerced<T>`、表单解析或请求绑定的目标。
@@ -3429,7 +3430,7 @@ ruvia::task<void> handler(ruvia::db_executor db, std::int64_t id) {
 
 #### 事务与错误分类
 
-- **可重试错误**：`bool is_retryable_db_error(const db_error& error) noexcept` 仅当 `error.kind() == db_error_kind::serialization_failure || error.kind() == db_error_kind::deadlock_detected` 时返回 `true`（如 PostgreSQL SQLSTATE `40001`/`40P01`、MariaDB 原生码 `1213` 或 SQLSTATE `40001`）。连接断开、客户端超时、锁等待超时与唯一键冲突不自动重试。
+- **可重试错误**：`is_retryable_db_error(error)` 仅在错误码为 `backend_error_code::command_failed` 且错误类别为 `serialization_failure` 或 `deadlock_detected` 时返回 `true`（如 PostgreSQL SQLSTATE `40001`/`40P01`、MariaDB 原生码 `1213` 或 SQLSTATE `40001`）。连接断开或客户端超时即使附带这些诊断码也不重试。锁等待超时与唯一键冲突同样不自动重试。
 - **内置事务退避重试与同步校验边界**：`db_executor::in_transaction(...)` 是唯一公开事务入口，通过 [`db_transaction_options`](#api-db-config-h) 的 `max_retries_`（默认 `0` 不重试）、`retry_base_delay_`（默认 `5 ms`）与 `retry_max_delay_`（默认 `200 ms`）内置 Full-Jitter 指数退避重试。在**返回冷任务前**同步校验宿主活跃态以及 `retry_base_delay_` / `retry_max_delay_`（`retry_max_delay_ < retry_base_delay_` 立即同步抛 `std::invalid_argument`）；`isolation_` / `access_mode_` 非法枚举底层值则在协程启动生成 `BEGIN` / `START TRANSACTION` 计划时抛 `std::invalid_argument`。协程入口锁定单一 `operation_deadline`，贯穿 `BEGIN`、业务回调 `fn(tx)`、`COMMIT`、失败 `ROLLBACK` 及冲突重试退避睡眠（退避睡眠受该剩余截止期截断，不超预算盲睡）。每次尝试新开事务并在失败且事务仍活跃时先尽力 `rollback()`。仅当错误满足 `is_retryable_db_error`、未超过 `max_retries_` 且本次尝试未发生已确认或结果不明的提交时，才按 `[0, min(retry_max_delay_, retry_base_delay_ * 2^attempt)]` 随机抖动退避后重跑回调 `fn(tx)`。例如，`tx.commit()` 成功后或驱动检测到 MariaDB 隐式提交后，回调再抛出冲突错误也不会重试。**回调内严禁执行不可重放的外部副作用、等待外部远程网络 I/O 或重入同数据库别名的外层池化 `db_executor`。**
 
 ```cpp

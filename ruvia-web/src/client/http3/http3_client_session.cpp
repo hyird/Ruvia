@@ -248,10 +248,9 @@ void http3_client_connection::session::close(std::error_code code) noexcept {
                 item.response_.attempt().response_started_ = http_multiplex_progress_access::receiving_headers(quic_->http3(), *item.id_);
             }
         }
-        if (auto* output = item.response_.output()) {
-            output->stop();
-        }
     });
+    // Wake the driver, not the queued producer. Exchange retirement stops
+    // output after publishing the failure, even before stream admission.
     wake();
     if (race_signal_) {
         race_signal_->notify();
@@ -345,9 +344,6 @@ void http3_client_stream::abandon(bool malformed) noexcept {
 
 void http3_client_stream::fail_closed(http3_error_code error) noexcept {
     error_ = error == http3_error_code::message_error ? make_error_code(http_client_errc::protocol_error) : make_error_code(http_client_errc::io_error);
-    if (auto* output = response_.output()) {
-        output->stop();
-    }
 }
 
 void http3_client_connection::session::reset_transport() noexcept {
@@ -372,12 +368,12 @@ void http3_client_connection::session::reset_stream(http3_client_stream& item, h
 }
 
 void http3_client_connection::session::cancel(http3_client_stream& item, std::error_code code, http3_error_code reset_code) noexcept {
+    if (item.failed()) {
+        return;
+    }
     item.error_ = code;
     reset_stream(item, reset_code);
     item.response_.request_informational_stop();
-    if (auto* output = item.response_.output()) {
-        output->stop();
-    }
     changed_.notify();
     writer_.notify();
     item.signal_.notify();
@@ -387,9 +383,6 @@ void http3_client_stream::fail(std::exception_ptr failure, client_stream_failure
     failure_ = std::move(failure);
     owner_.reset_stream(*this, source == client_stream_failure::response ? http3_error_code::message_error : http3_error_code::request_cancelled);
     response_.request_informational_stop();
-    if (auto* output = response_.output()) {
-        output->stop();
-    }
     owner_.changed_.notify();
     signal_.notify();
 }
@@ -489,9 +482,6 @@ void http3_client_stream::receive(const http3_transport_action_event& event) {
 
 void http3_client_stream::receive(const http_stream_request_unprocessed_event&) {
     retry_ = client_attempt_status::unprocessed;
-    if (auto* output = response_.output()) {
-        output->stop();
-    }
 }
 
 void http3_client_stream::receive(const http_stream_closed_event<http3_error_code>& event) {

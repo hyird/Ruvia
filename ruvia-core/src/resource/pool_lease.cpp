@@ -121,16 +121,17 @@ struct pool_lease_scheduler::waiter_state_type final {
     }
 
     void complete_waiters(wait_status status) noexcept {
-        // Disarm and detach the entire interrupted batch before a leave
-        // callback can cancel a peer, return a slot or close the pool.
+        // Detach the whole batch before cancelling timers: reclaiming the
+        // timer heap can reenter cancellation of a successor during traversal.
         waiter_list ready;
-        waiters_.for_each([&ready, status](detail::pool_lease_waiter& waiter) noexcept {
+        waiters_.for_each([this, &ready, status](detail::pool_lease_waiter& waiter) noexcept {
             if (status == wait_status::closed || !waiter.retained_io_) {
-                waiter.retire();
+                remove(waiter);
                 ready.push_back(waiter);
             }
         });
         while (auto* waiter = ready.try_pop_front()) {
+            waiter->retire();
             waiter->deliver(wait_result<pool_lease>::from_status(status));
         }
     }

@@ -161,7 +161,9 @@ TEST(RuviaHttpPublicApi, proxy_target_normalization_does_not_repair_invalid_abso
 TEST(RuviaHttpPublicApi, proxy_target_normalization_and_max_forwards) {
     for (const auto& [method, input, expected] : std::array<std::tuple<std::string_view, std::string_view, std::string_view>, 11>{{{"GET", "http://example.com:8080/a/b?x=1", "/a/b?x=1"}, {"GET", "https://example.com", "/"}, {"GET", "https://example.com?foo=bar", "/?foo=bar"}, {"GET", "/already/origin", "/already/origin"}, {"OPTIONS", "/path?", "/path?"}, {"OPTIONS", "http://example.com/path?", "/path?"}, {"OPTIONS", "http://example.test:8080", "*"}, {"OPTIONS", "http://example.test:8080/", "/"}, {"OPTIONS", "http://example.test:8080?", "/?"}, {"OPTIONS", "http://example.test:8080/?mode=status", "/?mode=status"}, {"options", "http://example.test:8080", "/"}}}) {
         EXPECT_EQ(normalize_http_proxy_request_target(method, input), expected);
-        EXPECT_EQ(normalize_http_proxy_request_target(make_http_request(method, input).value()), expected);
+        const auto request = make_http_request(method, input);
+        ASSERT_TRUE(request) << method << ' ' << input;
+        EXPECT_EQ(normalize_http_proxy_request_target(*request), expected);
     }
 
     for (const auto& [received, expected, adds_path] : std::array<std::tuple<std::string_view, std::string_view, bool>, 3>{{{"http://example.test:8080?next=/status?brief", "/?next=/status?brief", true}, {"http://example.test:8080/report%3Ffinal?next=%2Fsummary", "/report%3Ffinal?next=%2Fsummary", false}, {"http://example.test:8080/report?", "/report?", false}}}) {

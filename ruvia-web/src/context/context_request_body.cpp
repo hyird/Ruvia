@@ -394,13 +394,18 @@ task<std::optional<std::span<const std::byte>>> decoded_request_body_stream::rea
             }
         }
         if (const auto* output = step.get_if<decode_output>()) {
+            // A decoder started by the outer callback may have a wider limit
+            // than the route that is now consuming the rest of its output.
+            const auto limit = services_.max_decoded_request_body_bytes();
+            if (total_decoded_bytes_ > limit || output->text().size() > limit - total_decoded_bytes_) {
+                throw make_http_protocol_error(http_request_body_failure::too_large);
+            }
             // Only unconsumed transport bytes need owning across suspension.
             if (wire != nullptr && !pending.empty() && raw_encoded_.empty()) {
                 inbound_append(raw_encoded_, raw_encoded_reservation_, pending);
                 pending = raw_encoded_;
             }
-            const auto max_size = (std::numeric_limits<std::size_t>::max)();
-            total_decoded_bytes_ = output->text().size() > max_size - total_decoded_bytes_ ? max_size : total_decoded_bytes_ + output->text().size();
+            total_decoded_bytes_ += output->text().size();
             co_return output->bytes();
         }
         if (const auto* failure = step.get_if<http_content_decode_failure>()) {

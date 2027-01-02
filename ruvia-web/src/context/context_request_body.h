@@ -78,6 +78,11 @@ public:
         return facade_;
     }
 
+    // A request_stream callback may consume bytes before selecting a router.
+    [[nodiscard]] bool exceeds_limit(std::size_t limit) const noexcept {
+        return wire_bytes_consumed_ > limit || total_decoded_bytes_ > limit;
+    }
+
     [[nodiscard]] task<std::optional<std::span<const std::byte>>> read(operation_options operation);
     [[nodiscard]] task<std::string_view> read_all_buffered(operation_options operation);
     [[nodiscard]] task<void> discard(operation_options operation);

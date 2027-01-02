@@ -36,11 +36,6 @@ namespace ruvia::detail {
 
 class worker_loop_gate;
 
-// The worker whose run_context() is executing on this thread, or nullptr. A
-// plain thread-local read: worker-affine paths use it to skip the dispatcher
-// mutex once they know they run on their own worker.
-[[nodiscard]] const worker_dispatcher* current_worker_dispatcher() noexcept;
-
 #ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable : 4324)

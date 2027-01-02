@@ -49,8 +49,15 @@ std::string serialize_http1(const ruvia::http_response& resp) {
     const auto wp = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, resp);
     const auto conn = ruvia::plan_http1_request_connection(ruvia::http_protocol_version::http11, {.close_ = false, .keep_alive_ = false});
     ruvia::http_response_head_buffer head;
-    EXPECT_TRUE(ruvia::append_http1_response_head(resp, head, ruvia::plan_http1_buffered_response_head(wp, conn)).has_value());
-    return std::string(head.view()) + std::string(resp.body());
+    const auto result = ruvia::append_http1_response_head(resp, head, ruvia::plan_http1_buffered_response_head(wp, conn));
+    if (!result) {
+        ADD_FAILURE() << "HTTP/1 response head: " << static_cast<int>(result.error());
+        return {};
+    }
+    std::string wire;
+    wire.reserve(head.view().size() + resp.body().size());
+    wire.append(head.view()).append(resp.body());
+    return wire;
 }
 
 void expect_http1_206(std::string_view wire, std::span<const ruvia::http_header_view> req_h, std::string_view body, std::optional<std::string_view> ct = std::nullopt, std::optional<std::string_view> cr = std::nullopt, bool forbid_cr = false) {
@@ -317,7 +324,9 @@ TEST(RuviaHttpPublicApi, maximum_uint64_range_bounds_overflow_and_if_range) {
     // Multi-line If-Match + If-Range + case-insensitive ByTeS at u64_max end.
     constexpr auto etag = R"("current")";
     constexpr ruvia::http_header_view hdrs[]{{"If-Match", etag}, {"If-Match", R"("previous")"}, {"Range", "ByTeS=18446744073709551613-"}, {"If-Range", etag}};
-    const auto plan = ruvia::plan_http_representation_response(ruvia::make_http_request("GET", "/", hdrs, {}).value(), {.length_ = u64_max, .etag_ = etag}, honor_ranges);
+    const auto request = ruvia::make_http_request("GET", "/", hdrs, {});
+    ASSERT_TRUE(request);
+    const auto plan = ruvia::plan_http_representation_response(*request, {.length_ = u64_max, .etag_ = etag}, honor_ranges);
     ASSERT_TRUE(plan.status() == ruvia::http_status::partial_content && plan.partial() != nullptr && plan.authorized_by_if_range());
     ruvia::http_byte_range_slicer is({plan.partial(), 1}, u64_max);
     std::string ib;
@@ -340,7 +349,9 @@ TEST(RuviaHttpPublicApi, multipart_range_plans_ordering_cloning_spilling_and_ext
     std::string padded(512, '.');
     padded.replace(400, 3, "end").replace(4, 5, "start");
     const ruvia::http_header_view oh[]{{"Range", "bytes=400-402, 600-602, 4-8"}};
-    const auto op = ruvia::plan_http_representation_response(ruvia::make_http_request("GET", "/", oh, {}).value(), {.length_ = padded.size()}, honor_ranges);
+    const auto ordered = ruvia::make_http_request("GET", "/", oh, {});
+    ASSERT_TRUE(ordered);
+    const auto op = ruvia::plan_http_representation_response(*ordered, {.length_ = padded.size()}, honor_ranges);
     ASSERT_NE(op.multipart_ranges(), nullptr);
     expect_multipart_plan(*op.multipart_ranges(), padded, "text/plain", "ordered", "multipart/byteranges; boundary=ordered",
         "--ordered\r\nContent-Type: text/plain\r\nContent-Range: bytes 400-402/512\r\n\r\nend\r\n--ordered\r\nContent-Type: text/plain\r\nContent-Range: bytes 4-8/512\r\n\r\nstart\r\n--ordered--\r\n");
@@ -416,7 +427,9 @@ TEST(RuviaHttpPublicApi, http1_partial_responses_full_coverage_binary_multipart_
     // Full-coverage open-ended/suffix 206 responses preserve representation metadata.
     for (const auto field : {"bytes=0-", "bytes=-10"}) {
         const ruvia::http_header_view h[]{{"Range", field}};
-        const auto plan = ruvia::plan_http_representation_response(ruvia::make_http_request("GET", "/", h, {}).value(), {.length_ = 10}, honor_ranges);
+        const auto request = ruvia::make_http_request("GET", "/", h, {});
+        ASSERT_TRUE(request) << field;
+        const auto plan = ruvia::plan_http_representation_response(*request, {.length_ = 10}, honor_ranges);
         ASSERT_TRUE(plan.status() == ruvia::http_status::partial_content && plan.partial() != nullptr);
         ruvia::http_byte_range_slicer s({plan.partial(), 1}, 10, "text/plain; charset=utf-8");
         ruvia::http_response resp;
@@ -436,12 +449,17 @@ TEST(RuviaHttpPublicApi, http1_partial_responses_full_coverage_binary_multipart_
         "A\0\xff"
         "B\r\n\x80Z"sv;
     const ruvia::http_header_view sh[]{{"Range", "bytes=1-2"}};
-    const auto sp = ruvia::plan_http_representation_response(ruvia::make_http_request("GET", "/", sh, {}).value(), {.length_ = bin.size()}, honor_ranges);
+    const auto single = ruvia::make_http_request("GET", "/", sh, {});
+    ASSERT_TRUE(single);
+    const auto sp = ruvia::plan_http_representation_response(*single, {.length_ = bin.size()}, honor_ranges);
+    ASSERT_NE(sp.partial(), nullptr);
     ruvia::http_byte_range_slicer ss({sp.partial(), 1}, bin.size(), "application/octet-stream");
     EXPECT_TRUE(slice_all(ss, {bin.substr(0, 2), bin.substr(2)}) == "\0\xff"sv && ss.content_range() == "bytes 1-2/8");
 
     const ruvia::http_header_view mh[]{{"Range", "bytes=1-2,5-6"}};
-    const auto mp = ruvia::plan_http_representation_response(ruvia::make_http_request("GET", "/", mh, {}).value(), {.length_ = bin.size()}, honor_ranges);
+    const auto multiple = ruvia::make_http_request("GET", "/", mh, {});
+    ASSERT_TRUE(multiple);
+    const auto mp = ruvia::plan_http_representation_response(*multiple, {.length_ = bin.size()}, honor_ranges);
     ASSERT_NE(mp.multipart_ranges(), nullptr);
     constexpr auto mp_exp = "--binary-parts\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 1-2/8\r\n\r\n\0\xff\r\n--binary-parts\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 5-6/8\r\n\r\n\n\x80\r\n--binary-parts--\r\n"sv;
     ruvia::http_byte_range_slicer ms(*mp.multipart_ranges(), bin.size(), "application/octet-stream", "binary-parts");

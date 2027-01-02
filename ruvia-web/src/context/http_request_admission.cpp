@@ -117,7 +117,6 @@ void context_cors_policy::apply(http_response& response) const {
 http_request_admission_policy http_request_admission_policy::server(const http_server_options& options) noexcept {
     return {
         .max_stream_body_bytes_ = options.server_.max_stream_body_bytes_,
-        .max_buffered_body_bytes_ = options.server_.max_buffered_body_bytes_,
         .apply_rate_limit_ = true,
         .verify_target_origin_ = true,
     };

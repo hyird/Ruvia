@@ -1445,7 +1445,7 @@ HTTP/1、HTTP/2、HTTP/3 写出器按请求方法校验最终状态。已知方�
 | `206` | 单段须有已满足的 `Content-Range`；`bytes` 区间须匹配已知正文长度，总长可为 `*`。`multipart/byteranges` 须有合法 `boundary`，禁止顶层 `Content-Range`（RFC 9110 §15.3.7）。 |
 | `416` | `Content-Range` 可省略，否则须为 `单位 */十进制总长`，总长与错误正文长度无关（§§14.4、15.5.17）。其他状态也检查字段语法，范围单位不能为 `none`。 |
 | `401` / `407` / `405` | 分别须有 `WWW-Authenticate` 质询、`Proxy-Authenticate` 质询、`Allow`（可为空）。缺失或非法返回 `http_response_head_error::invalid_message`。 |
-| [认证质询](https://www.rfc-editor.org/rfc/rfc9110.html#section-11.2) | 应用选择方案，后接可选的 `token68` 或参数列表。同名字段按线序合并，跨行引号内的逗号属于参数值。单个质询内参数名按 ASCII 忽略大小写判重。仅非 `401` 的 `WWW-Authenticate` 可单独发送空列表。本地生成时禁止空成员和参数 `=` 两侧空白，转发沿用接收方规则。 |
+| [认证质询](https://www.rfc-editor.org/rfc/rfc9110.html#section-11.3) | 应用选择方案，后接可选的 `token68` 或参数列表。同名字段按线序合并，跨行引号内的逗号属于参数值。单个质询内参数名按 ASCII 忽略大小写判重。仅非 `401` 的 `WWW-Authenticate` 可单独发送空列表。本地生成时禁止空成员和参数 `=` 两侧空白；转发时忽略参数列表中的空成员，包括首个参数之前的空成员，但方案与参数列表之间仍须有空格。 |
 | `headers() &` / `headers() const&` | 左值借用整个首部块（可变或只读），有效至本响应下一次首部变更或销毁；右值重载被删除，拒绝从临时响应取得悬垂引用。 |
 | `take_headers() && noexcept` | 移交首部块，不复制字段字节；源首部为空，状态与正文不变。迭代器应从结果重新获取。 |
 | `header(name) const&` / `unique_header(name) const&` | 按名称大小写不敏感首行查找或三态唯一查找，语义同 [`http_response_headers::header` / `unique_header`](#api-http-response-headers-h)；返回视图借用本响应。右值重载删除。 |

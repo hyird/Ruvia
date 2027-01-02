@@ -120,6 +120,8 @@ TEST(Ruvia, db_retry_classification_move_only_result_permanent_errors_and_cancel
              std::pair{db_error(cf, db_driver::postgresql, "lt", {.kind_ = db_error_kind::lock_timeout, .sqlstate_ = "55P03"}), false},
              std::pair{db_error(cf, db_driver::mariadb, "u", {.kind_ = db_error_kind::unique_violation, .vendor_code_ = 1062, .sqlstate_ = "23000"}), false},
              std::pair{db_error(backend_error_code::io_error, db_driver::mariadb, "io", {.kind_ = db_error_kind::connection_lost, .vendor_code_ = 1213}), false},
+             std::pair{db_error(backend_error_code::io_error, db_driver::postgresql, "io", {.kind_ = db_error_kind::serialization_failure, .sqlstate_ = "40001"}), false},
+             std::pair{db_error(backend_error_code::timeout, db_driver::mariadb, "timeout", {.kind_ = db_error_kind::deadlock_detected, .vendor_code_ = 1213}), false},
              std::pair{db_error(backend_error_code::timeout, db_driver::mariadb, "to", {.kind_ = db_error_kind::statement_timeout}), false},
              std::pair{db_error(cf, std::nullopt, "unk", {.kind_ = db_error_kind::other, .vendor_code_ = 1213}), false},
          }) {

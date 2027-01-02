@@ -382,7 +382,7 @@ void* redis_reply_builder::dispatch_direct(const redisReadTask* task_value, cons
     if (direct_sink_ != nullptr) {
         try {
             if (task_value->type == REDIS_REPLY_ERROR) {
-                throw redis_error(backend_error_code::command_failed, std::get<std::string_view>(token));
+                throw redis_server_error(std::get<std::string_view>(token));
             }
             const auto index = task_value->parent == nullptr ? std::size_t{0} : static_cast<std::size_t>(task_value->idx);
             (*direct_sink_)(token, hiredis_task_depth(task_value), index);
@@ -563,7 +563,7 @@ namespace {
 
 void throw_if_redis_error(const redis_value& value) {
     if (value.is_error()) {
-        throw redis_error(backend_error_code::command_failed, value.error());
+        throw redis_server_error(value.error());
     }
 }
 
@@ -1046,9 +1046,7 @@ namespace {
         case backend_error_code::protocol_error:
             return {.kind_ = redis_error_kind::protocol_mismatch};
         case backend_error_code::command_failed: {
-            const auto payload = strip_transaction_reply_header(message);
-            const auto space = payload.find_first_of(" \t\r\n");
-            const auto token = space == std::string_view::npos ? payload : payload.substr(0, space);
+            const auto token = message.substr(0, message.find(' '));
             if (!is_redis_error_prefix_token(token)) {
                 return {.kind_ = redis_error_kind::other};
             }
@@ -1081,8 +1079,15 @@ namespace {
 
 }  // namespace
 
+redis_error detail::redis_server_error(std::string_view payload) {
+    // Only the wire prefix can signal a script cache miss. A script may
+    // itself return text resembling our formatted transaction diagnostics.
+    constexpr auto code = backend_error_code::command_failed;
+    return redis_error(code, payload, classify_redis_error(code, payload));
+}
+
 redis_error::redis_error(backend_error_code code, std::string_view message) :
-    redis_error(code, message, classify_redis_error(code, message)) {}
+    redis_error(code, message, classify_redis_error(code, strip_transaction_reply_header(message))) {}
 
 redis_error::redis_error(backend_error_code code, std::string_view message, redis_error_info info) :
     std::system_error(make_error_code(code), std::string(message)),

@@ -377,6 +377,14 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
             if (inspector_error == NGHTTP3_ERR_H3_EXCESSIVE_LOAD) {
                 return impl_->fail(inspector_error);
             }
+            // FIN can precede decoding of the last 1xx. Cancel the incomplete
+            // response before nghttp3 resumes it on the encoder stream and
+            // turns the missing final head into a connection error (§4.1.2).
+            for (const auto id : input.resumed_interims_) {
+                if (auto* stream = impl_->find_stream(id); stream && stream->received_fin_) {
+                    impl_->reject_received_message(*stream);
+                }
+            }
             auto chunk = bytes.first(bytes.size() - input.trailing_bytes_);
             bytes = bytes.last(input.trailing_bytes_);
             // Defer the last length byte and partial push ID until the ID arrives.

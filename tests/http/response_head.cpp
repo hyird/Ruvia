@@ -986,7 +986,10 @@ TEST(Ruvia, received_challenge_parameters_span_lines_but_not_token68) {
     const std::array received{http_header_view{"WWW-Authenticate", "Digest realm = \"one,two\",,"}, http_header_view{"WWW-Authenticate", "nonce \t= token, Negotiate +/a=="}};
     ASSERT_TRUE(ruvia::merge_http_304_response_headers(response, received));
     EXPECT_NE(emit_buffered(response).find("WWW-Authenticate: Digest realm = \"one,two\",,\r\nWWW-Authenticate: nonce \t= token, Negotiate +/a==\r\n"), std::string::npos);
-    for (const auto value : {", ,", "Digest realm = x, REALM = y", "Negotiate +/a==, realm = x", "Digest realm = \"open", "Digest realm = x, nonce ="}) {
+    const std::array leading_empty{http_header_view{"WWW-Authenticate", "Digest , , realm=x, nonce=y, Basic realm=z"}};
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(response, leading_empty));
+    EXPECT_NE(emit_buffered(response).find("WWW-Authenticate: Digest , , realm=x, nonce=y, Basic realm=z\r\n"), std::string::npos);
+    for (const auto value : {", ,", "Digest, realm=x", "Digest\t, realm=x", "Digest , realm=x, REALM=y", "Digest realm = x, REALM = y", "Negotiate +/a==, realm = x", "Digest realm = \"open", "Digest realm = x, nonce ="}) {
         const std::array invalid{http_header_view{"WWW-Authenticate", value}};
         ASSERT_TRUE(ruvia::merge_http_304_response_headers(response, invalid));
         EXPECT_THROW((void)emit_buffered(response), std::invalid_argument) << value;
@@ -1022,7 +1025,7 @@ TEST(Ruvia, required_response_fields_validate_combined_sender_lists) {
         const auto field = status == http_status::unauthorized ? "WWW-Authenticate" : "Proxy-Authenticate";
         http_response response;
         response.status(status);
-        for (const auto invalid : {"Basic ???", "Basic realm =auth", "Basic realm= auth", "Basic realm=\"unterminated", "Negotiate YWJj==, realm=extra", "Bearer, , Basic", "Bearer, Bad;scheme"}) {
+        for (const auto invalid : {"Basic ???", "Basic , realm=auth", "Basic realm =auth", "Basic realm= auth", "Basic realm=\"unterminated", "Negotiate YWJj==, realm=extra", "Bearer, , Basic", "Bearer, Bad;scheme"}) {
             response.header(field, invalid);
             EXPECT_EQ(ruvia::commit_http1_final_response(response, connection), tl::unexpected(http_response_head_error::invalid_message)) << invalid;
             EXPECT_FALSE(response.header("Connection"));

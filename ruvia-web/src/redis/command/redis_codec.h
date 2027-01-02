@@ -365,6 +365,7 @@ struct redis_types_access final {
 [[nodiscard]] std::int64_t redis_value_integer(const redis_value& value);
 [[nodiscard]] bool redis_value_integer_bool(const redis_value& value);
 [[nodiscard]] std::span<redis_value> redis_value_array(redis_value& value);
+[[nodiscard]] redis_error redis_server_error(std::string_view payload);
 void throw_if_redis_transaction_reply_error(const redis_value& value, std::size_t index);
 
 // Reply decoders. Those taking only (redis_value&&) are mappers for

@@ -280,7 +280,7 @@ void http3_raw_header_inspector::inspect_qpack_headers(bidi_stream_state& stream
     stream.blocked_fin_ = frame_ended;
 }
 
-void http3_raw_header_inspector::drain_blocked_streams() {
+void http3_raw_header_inspector::drain_blocked_streams(stream_input& input) {
     if (blocked_streams_.empty() || !decoder_ || protocol_error_ < 0) {
         return;
     }
@@ -322,6 +322,9 @@ void http3_raw_header_inspector::drain_blocked_streams() {
                 stream->blocked_fin_ = false;
                 boundaries.clear();
                 stream->blocked_headers_.clear();
+                if (stream->awaiting_final_headers()) {
+                    input.resumed_interims_.push_back(stream->id_);
+                }
                 break;
             }
             offset = end;
@@ -344,7 +347,7 @@ void http3_raw_header_inspector::clear_blocked(bidi_stream_state& stream) noexce
     stream.blocked_headers_.clear();
 }
 
-void http3_raw_header_inspector::feed_qpack_encoder(std::span<const std::byte> payload) {
+void http3_raw_header_inspector::feed_qpack_encoder(std::span<const std::byte> payload, stream_input& input) {
     if (payload.empty() || protocol_error_ < 0) {
         return;
     }
@@ -362,7 +365,7 @@ void http3_raw_header_inspector::feed_qpack_encoder(std::span<const std::byte> p
         record_protocol_error(rc == NGHTTP3_ERR_QPACK_HEADER_TOO_LARGE ? NGHTTP3_ERR_QPACK_ENCODER_STREAM_ERROR : static_cast<int>(rc));
         return;
     }
-    drain_blocked_streams();
+    drain_blocked_streams(input);
 }
 
 // nghttp3 rejects a zero-length Origin-Entry. RFC 9412 §2.1 permits
@@ -591,7 +594,7 @@ void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, 
             control_scanner_.deferred_push_length_ = bytes[bytes.size() - input.deferred_bytes_];
         }
     } else if (stream_id == qpack_encoder_stream_id_) {
-        feed_qpack_encoder(bytes);
+        feed_qpack_encoder(bytes, input);
     }
 }
 
@@ -607,7 +610,7 @@ bool http3_raw_header_inspector::fin_before_final_headers(std::int64_t stream_id
     const auto* stream = bidi_streams_.find(stream_id);
     // Complete HEADERS can still be waiting for QPACK instructions. A
     // truncated frame, on the other hand, is a connection error (§7.1).
-    return !stream || (stream->phase_ == section_phase::head && !stream->blocked_ && !stream->rejected_ && !stream->read_aborted_ && !stream->frame_scanner_.partial_frame());
+    return !stream || stream->awaiting_final_headers();
 }
 
 int http3_raw_header_inspector::inspect_fin(std::int64_t stream_id) const noexcept {

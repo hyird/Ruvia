@@ -779,6 +779,32 @@ TEST(Ruvia, http3_headers_require_a_qpack_prefix_even_for_empty_trailers) {
     EXPECT_FALSE(response.ended(4));
 }
 
+TEST(Ruvia, http3_qpack_resumption_isolates_fin_after_interim_response) {
+    http3_peers peers;
+    ASSERT_TRUE(peers.exchange_settings());
+    http3_event_log request, response;
+    ASSERT_TRUE(peers.send_request(0, get_request_head, true, request));
+    ASSERT_TRUE(peers.send_request(4, get_request_head, true, request));
+
+    // Both 103 responses depend on the same insertion. Only stream 0 has FIN.
+    std::string hints;
+    append_http3_wire_frame(hints, 1, std::string_view("\x02\0\xd8\x80", 4));
+    for (const auto id : {0U, 4U}) {
+        ASSERT_EQ(receive_http3_wire_response(peers, id, hints, id == 0, response).status_, ruvia::http3_transport_status::accepted);
+    }
+    ASSERT_TRUE(response.headers_.empty());
+    std::string encoder;
+    append_qpack_integer(encoder, 4096, 5, 0x20);
+    encoder.append("\x41x\x01y");
+    ASSERT_EQ(receive_http3_wire(peers.client_, 7, encoder, false, peers.timestamp_, response).status_, ruvia::http3_transport_status::accepted);
+    EXPECT_TRUE(has_local_message_error(response, 0, true));
+    EXPECT_FALSE(response.ended(0));
+    ASSERT_EQ(response.headers_.size(), 1U);
+    EXPECT_EQ(response.headers_.front().status_, ruvia::http_received_status{103});
+    ASSERT_EQ(receive_http3_wire_response(peers, 4, wire_headers({{":status", "204"}}), true, response).status_, ruvia::http3_transport_status::accepted);
+    EXPECT_TRUE(response.ended(4));
+}
+
 TEST(Ruvia, http3_quic_retirement_preserves_a_complete_qpack_blocked_response) {
     http3_peers peers({.settings_ = {.enable_h3_datagram_ = true}}, {.settings_ = {.enable_h3_datagram_ = true}});
     ASSERT_TRUE(peers.exchange_settings());

@@ -868,13 +868,17 @@ template <ruvia_model target_type, typename source_type>
     target_type result{};
     visit_model_fields(result, [&](const auto& descriptor, auto& slot) {
         constexpr auto name = std::remove_cvref_t<decltype(descriptor)>::source_name;
-        if constexpr (model_has_field_or_extension<src_model, name>()) {
-            using slot_type = std::remove_cvref_t<decltype(slot)>;
+        using slot_type = std::remove_cvref_t<decltype(slot)>;
+        if constexpr (!model_has_field_or_extension<src_model, name>()) {
+            static_assert(!slot_type::required || slot_type::nullable, "required projection field is missing from the source model");
+            slot.apply_default();
+        } else {
             using field_type = typename slot_type::value_type;
             if (!source.template has_value<name>() && !source.template is_null<name>()) {
-                if constexpr (slot_type::field_options_type::has_default) {
-                    slot.apply_default();
+                if constexpr (slot_type::required && !slot_type::nullable) {
+                    throw std::invalid_argument("missing source value for required model field");
                 }
+                slot.apply_default();
                 return;
             }
             if (source.template is_null<name>()) {
@@ -887,9 +891,7 @@ template <ruvia_model target_type, typename source_type>
                     if constexpr (moving) {
                         source.template reset<name>();
                     }
-                    if constexpr (slot_type::field_options_type::has_default) {
-                        slot.apply_default();
-                    }
+                    slot.apply_default();
                 } else {
                     throw std::invalid_argument("NULL source field cannot project to non-nullable model field");
                 }

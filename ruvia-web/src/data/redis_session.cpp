@@ -14,6 +14,7 @@
 #include <string_view>
 #include <utility>
 
+#include "redis/command/redis_codec.h"
 #include "ruvia/context.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/redis_executor.h"
@@ -163,19 +164,19 @@ private:
         co_return (co_await std::move(command)).applied();
     }
 
+    static bool mutation_applied(std::int64_t count) {
+        if (count != 0 && count != 1) {
+            throw redis_error(backend_error_code::protocol_error, "unexpected redis session mutation count");
+        }
+        return count == 1;
+    }
+
     static task<bool> finish_rotation(task<redis_value> command) {
-        const auto result_value = co_await std::move(command);
-        if (result_value.is_error()) {
-            throw redis_error(backend_error_code::command_failed, result_value.error());
-        }
-        if (!result_value.is_integer()) {
-            throw redis_error(backend_error_code::protocol_error, "redis session rotation returned non-integer reply");
-        }
-        co_return result_value.integer() == 1;
+        co_return mutation_applied(detail::redis_value_integer(co_await std::move(command)));
     }
 
     static task<bool> finish_delete(task<std::int64_t> command) {
-        co_return (co_await std::move(command)) > 0;
+        co_return mutation_applied(co_await std::move(command));
     }
 
     redis_executor redis_;

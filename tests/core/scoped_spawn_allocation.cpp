@@ -365,6 +365,35 @@ TEST(Ruvia, pool_lease_does_not_publish_before_timer_registration_succeeds) {
     ruvia::test::scoped_spawn_allocation_tests::run_registration_failure_test(ruvia::test::scoped_spawn_allocation_tests::verify_lease_registration_failure);
 }
 
+TEST(Ruvia, pool_lease_close_commits_all_waiters_before_timer_reclamation) {
+    using namespace ruvia::test::scoped_spawn_allocation_tests;
+    ruvia::test::run_on_io_loop([](const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        ruvia::pool_lease_scheduler scheduler(1, worker);
+        auto held = scheduler.try_acquire().value();
+        ruvia::stop_source peer;
+        ruvia::task_group queued(worker);
+        const auto expect_closed = [](ruvia::pool_lease_acquire_operation wait) -> ruvia::task<void> {
+            EXPECT_EQ((co_await std::move(wait)).status(), ruvia::wait_status::closed);
+        };
+        // Grow the timer heap, then leave only the head waiter's timer armed.
+        ruvia::worker_timer_registration extra;
+        EXPECT_TRUE(extra.schedule(worker, pending_deadline, [](ruvia::worker_timer_status) noexcept {}));
+        queued.spawn(expect_closed(scheduler.acquire({.timeout_ = ruvia::operation_timeout(pending_deadline)})));
+        queued.spawn(expect_closed(scheduler.acquire({.stop_token_ = peer.token()})));
+        extra.cancel();
+        const auto cancel_peer = [&peer] {
+            peer.request_stop();
+        };
+        before_allocation = cancel_peer;
+        const bool closed = scheduler.close();
+        before_allocation = nullptr;
+        EXPECT_TRUE(closed && peer.stop_requested());
+        held.release();
+        co_await queued.join();
+        EXPECT_EQ(scheduler.leased_count(), 0U);
+    }, 1);
+}
+
 TEST(Ruvia, channel_receivers_keep_their_original_worker_during_allocation) {
     ruvia::test::handoff_worker owner, other;
     auto endpoint = owner.worker_;
@@ -385,6 +414,30 @@ TEST(Ruvia, channel_receivers_keep_their_original_worker_during_allocation) {
     EXPECT_EQ(reply.first.worker().id(), owner.worker_.id());
     owner.stop_and_run();
     other.stop_and_run();
+}
+
+TEST(Ruvia, attached_worker_allows_nested_stop_registration_during_growth) {
+    ruvia::test::handoff_worker owner;
+    ruvia::worker_stop_registration nested;
+    int calls = 0;
+    const auto cleanup = [&calls]() -> ruvia::task<void> {
+        ++calls;
+        co_return;
+    };
+    const auto register_nested = [&owner, &nested, &cleanup] {
+        nested = owner.worker_.on_stop(cleanup);
+    };
+    // The first allocation owns the listener; the next grows the registry.
+    const auto arm_nested = [&register_nested] {
+        before_allocation = register_nested;
+    };
+    before_allocation = arm_nested;
+    auto outer = owner.worker_.on_stop(cleanup);
+    before_allocation = nullptr;
+    EXPECT_TRUE(outer.registered() && nested.registered());
+    owner.stop_and_run();
+    EXPECT_EQ(calls, 2);
+    EXPECT_FALSE(outer.registered() || nested.registered());
 }
 
 TEST(Ruvia, worker_group_stop_during_membership_growth_rejects_uncommitted_member) {

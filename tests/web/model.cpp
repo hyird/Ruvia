@@ -314,6 +314,22 @@ TEST(RuviaHttpModel, utf8_rules_aliases_one_of_cross_field_and_macro_free_valida
     EXPECT_TRUE(ruvia::matches_pattern<"^[a-z]+\\d?$">("abc7"));
 }
 
+TEST(RuviaHttpModel, projection_rejects_missing_required_values_and_defaults_unmapped_fields) {
+    uniform_accessor_patch partial;
+    EXPECT_THROW((void)ruvia::project_fields<uniform_accessor_model>(partial), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::project_fields_view<uniform_accessor_model>(partial), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::project_fields<uniform_accessor_model>(std::move(partial)), std::invalid_argument);
+
+    RUVIA_MODEL(id_only, RUVIA_REQUIRED_FIELD(id, std::int64_t));
+    id_only source;
+    source.set<"id">(42);
+    const auto projected = ruvia::project_fields<uniform_accessor_model>(source);
+    EXPECT_EQ(projected.get<"id">(), 42);
+    EXPECT_EQ(projected.get<"count">(), 5U);
+    EXPECT_FALSE(projected.is_present<"count">());
+    EXPECT_FALSE(projected.has_value<"note">());
+}
+
 TEST(RuviaHttpModel, uniform_accessors_and_read_only_patch_contract) {
     uniform_accessor_model m;
     static_assert(std::same_as<decltype(m.get<"id">()), const std::int64_t&>);

@@ -187,13 +187,31 @@ void worker_loop_gate::track_stop_listener(const std::shared_ptr<worker_stop_lis
     if (attached == nullptr) {
         return;
     }
-    const std::lock_guard lock(attached->stop_listeners_mutex_);
-    if (attached->stop_listeners_.size() == attached->stop_listeners_.capacity()) {
-        std::erase_if(attached->stop_listeners_, [](const std::weak_ptr<worker_stop_listener>& entry) noexcept {
+    // Allocation can reenter on_stop() on the same attachment. Grow separate
+    // storage unlocked and only install it if the registry still needs it.
+    auto& listeners = attached->stop_listeners_;
+    decltype(attached->stop_listeners_) grown;
+    std::unique_lock lock(attached->stop_listeners_mutex_);
+    while (listeners.size() == listeners.capacity()) {
+        std::erase_if(listeners, [](const auto& entry) noexcept {
             return entry.expired();
         });
+        if (listeners.size() < listeners.capacity()) {
+            break;
+        }
+        if (grown.capacity() > listeners.size()) {
+            for (auto& entry : listeners) {
+                grown.push_back(std::move(entry));
+            }
+            listeners.swap(grown);
+            break;
+        }
+        const auto capacity = listeners.size() * 2 + 1;
+        lock.unlock();
+        grown.reserve(capacity);
+        lock.lock();
     }
-    attached->stop_listeners_.emplace_back(listener);
+    listeners.emplace_back(listener);
 }
 
 void worker_loop_gate::cancel_unstarted_stop_listeners(attached_context& attached) noexcept {
@@ -272,7 +290,7 @@ root_task_completion::root_task_completion(const worker_ref& worker_value, std::
 root_task_completion::~root_task_completion() = default;
 
 void root_task_completion::require_foreign_thread() const {
-    if ((dispatcher_ && dispatcher_->is_current()) || worker_ref::current().valid()) {
+    if (current_worker_dispatcher() || (dispatcher_ && dispatcher_->is_current())) {
         throw std::logic_error("cannot wait for a root task on a worker thread");
     }
 }
