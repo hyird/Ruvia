@@ -1413,6 +1413,16 @@ TEST(Ruvia, generated_text_delsp_requires_flowed_plain_text) {
     EXPECT_TRUE(is_valid_http_response_field("Content-Type", R"(Text/Plain;DelSp=Yes;FORMAT="Flowed")"));
     EXPECT_TRUE(is_valid_http_request_application_field("Content-Type", "text/plain;format=flowed;delsp=no"));
     EXPECT_TRUE(is_valid_http_request_application_field("Accept", "text/plain;delsp=yes"));
+    for (const auto type : {"text/plain;format=unknown", R"(text/plain;format="")", "text/plain;delsp=maybe"}) {
+        EXPECT_TRUE(is_valid_http_content_type_field_value(type)) << type;
+        EXPECT_FALSE(is_valid_http_request_application_field("Content-Type", type)) << type;
+        EXPECT_FALSE(is_valid_http_response_field("Content-Type", type)) << type;
+        EXPECT_FALSE(is_valid_http_request_application_field("Accept", type)) << type;
+        EXPECT_FALSE(is_valid_http_response_field("Accept-Patch", type)) << type;
+        EXPECT_FALSE(is_valid_http_response_field("Accept-Query", type)) << type;
+    }
+    EXPECT_TRUE(is_valid_http_response_field("Accept-Query", R"(text/plain;format="FiXeD", text/plain;delsp=No)"));
+    EXPECT_TRUE(is_valid_http_response_field("Content-Type", R"(text/plain;format="F\ixed")"));
     EXPECT_TRUE(is_valid_http_response_field("Content-Type", "application/example;delsp=yes"));
 }
 
@@ -1456,6 +1466,14 @@ TEST(Ruvia, markdown_requires_charset_only_for_content_and_matches_variant_witho
     EXPECT_FALSE(is_valid_http_content_type_field_value("text/markdown;variant=CommonMark"));
     EXPECT_FALSE(is_valid_http_content_type_field_value(R"(text/markdown;charset="")"));
     EXPECT_TRUE(is_valid_http_request_application_field("Accept", "text/markdown;variant=commonmark"));
+    for (const auto type : {R"(text/markdown;charset=utf-8;variant="")", "text/markdown;charset=utf-8;variant=\"a\xc3\xa9\""}) {
+        EXPECT_FALSE(is_valid_http_content_type_field_value(type)) << type;
+        EXPECT_FALSE(is_valid_http_request_application_field("Accept", type)) << type;
+        EXPECT_FALSE(is_valid_http_response_field("Accept-Patch", type)) << type;
+    }
+    EXPECT_FALSE(is_valid_http_response_field("Accept-Query", R"(text/markdown;variant="")"));
+    EXPECT_FALSE(is_valid_http_request_application_field("Accept", R"(text/markdown;charset="")"));
+    EXPECT_TRUE(is_valid_http_response_field("Accept-Query", R"(text/markdown;variant="My-Flavor")"));
     EXPECT_EQ(media_quality({R"(text/*;variant="common\mark";q=0, */*)"}, offered), 0);
     EXPECT_EQ(media_quality({"text/markdown;variant=Original, text/*;q=0.2"}, offered), 200);
 }

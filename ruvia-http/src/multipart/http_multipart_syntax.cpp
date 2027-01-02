@@ -300,6 +300,19 @@ struct message_parameter final {
     return true;
 }
 
+// RFC 7763 §2: a plain US-ASCII hint. The stricter registry grammar
+// in §6.1 applies to registered identifiers, not every private variant.
+[[nodiscard]] bool valid_markdown_variant(message_parameter::cursor input) noexcept {
+    auto ch = input.next();
+    do {
+        if (ch < 0x20 || ch > 0x7e) {
+            return false;
+        }
+        ch = input.next();
+    } while (ch != -1);
+    return true;
+}
+
 // RFC 7111 §5.1: compare the decoded value, including MIME continuations.
 [[nodiscard]] bool valid_csv_header(message_parameter::cursor input) noexcept {
     const auto matches = [input](std::string_view value) noexcept {
@@ -568,6 +581,11 @@ bool valid_http_calendar_parameter(std::string_view name, std::string_view value
     return valid_calendar_token({std::span(&section, 1)});
 }
 
+bool valid_http_markdown_variant(std::string_view value) noexcept {
+    const auto section = http_parameter_section(value);
+    return valid_markdown_variant({std::span(&section, 1)});
+}
+
 bool valid_http_csv_header(std::string_view value) noexcept {
     const auto section = http_parameter_section(value);
     return valid_csv_header({std::span(&section, 1)});
@@ -692,16 +710,15 @@ bool valid_mime_media_type(std::string_view value, const multipart_boundary& enc
         return collect_mime_parameters(value, {{"header", header}}) &&
             (header.seen_ == 0 || (!header.has_gap() && valid_csv_header(header.begin_value())));
     }
-    if (!opaque && text && (is("markdown") || is("vcard"))) {
+    if (!opaque && text && is("markdown")) {
+        message_parameter charset, variant;
+        return collect_mime_parameters(value, {{"charset", charset}, {"variant", variant}}) && charset.complete() &&
+            (variant.seen_ == 0 || (!variant.has_gap() && valid_markdown_variant(variant.begin_value())));
+    }
+    if (!opaque && text && is("vcard")) {
         message_parameter charset;
-        if (!collect_mime_parameters(value, {{"charset", charset}})) {
-            return false;
-        }
-        // Markdown requires a charset; vCard permits only UTF-8 (RFC 6350 §3.1).
-        if (is("markdown")) {
-            return charset.complete();
-        }
-        return charset.seen_ == 0 || (charset.complete() && charset.begin_value().equals_lowercase("utf-8"));
+        return collect_mime_parameters(value, {{"charset", charset}}) &&
+            (charset.seen_ == 0 || (charset.complete() && charset.begin_value().equals_lowercase("utf-8")));
     }
     const bool calendar = text && is("calendar");
     if (calendar && !opaque) {

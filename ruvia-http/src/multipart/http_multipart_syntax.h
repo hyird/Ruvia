@@ -31,6 +31,7 @@ struct multipart_requirements final {
 [[nodiscard]] std::optional<multipart_boundary> multipart_boundary_from_parameters(std::string_view suffix, std::string_view subtype) noexcept;
 [[nodiscard]] bool valid_http_fragment_numbers(std::string_view number, std::string_view total) noexcept;
 [[nodiscard]] bool valid_http_csv_header(std::string_view value) noexcept;
+[[nodiscard]] bool valid_http_markdown_variant(std::string_view value) noexcept;
 [[nodiscard]] bool valid_http_calendar_parameter(std::string_view name, std::string_view value) noexcept;
 
 struct external_body_requirements final {

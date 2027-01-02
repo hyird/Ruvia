@@ -93,10 +93,31 @@ namespace {
     return !actual.empty() && http_media_parameter_value_equals(actual, expected, true);
 }
 
+enum class parameter_role : std::uint8_t { media_type,
+    checked_media_type,
+    generated_media_type,
+    range,
+    generated_range };
+
 // HTTP and Structured Fields supply the same token or quoted spelling.
-[[nodiscard]] bool valid_registered_parameter(const http_media_type_parts& parts, std::string_view name, std::string_view value) noexcept {
+[[nodiscard]] bool valid_registered_parameter(const http_media_type_parts& parts, std::string_view name, std::string_view value, parameter_role role) noexcept {
     if (!http_ascii_equals_ignore_case(parts.type_, "text")) {
         return true;
+    }
+    // RFC 3676 §4 defines fallbacks for unknown values on receipt only.
+    if (role != parameter_role::checked_media_type && http_ascii_equals_ignore_case(parts.subtype_, "plain")) {
+        if (http_ascii_equals_ignore_case(name, "format")) {
+            return parameter_is(value, "fixed") || parameter_is(value, "flowed");
+        }
+        if (http_ascii_equals_ignore_case(name, "delsp")) {
+            return parameter_is(value, "yes") || parameter_is(value, "no");
+        }
+    }
+    if (http_ascii_equals_ignore_case(parts.subtype_, "markdown")) {
+        if (http_ascii_equals_ignore_case(name, "variant")) {
+            return valid_http_markdown_variant(value);
+        }
+        return !http_ascii_equals_ignore_case(name, "charset") || value != "\"\"";
     }
     if (http_ascii_equals_ignore_case(parts.subtype_, "calendar")) {
         return valid_http_calendar_parameter(name, value);
@@ -107,11 +128,6 @@ namespace {
     // RFC 6350 §§3.1, 10.1: a vCard charset cannot override UTF-8.
     return !http_ascii_equals_ignore_case(parts.subtype_, "vcard") || !http_ascii_equals_ignore_case(name, "charset") || parameter_is(value, "utf-8");
 }
-
-enum class parameter_role : std::uint8_t { media_type,
-    checked_media_type,
-    range,
-    generated_range };
 
 struct media_offer;
 
@@ -241,7 +257,7 @@ struct http_media_type_parameters final {
             if (index == max_media_parameters || parameter_value.empty()) {
                 return false;
             }
-            if ((role == parameter_role::checked_media_type || role == parameter_role::generated_range) && !valid_registered_parameter(parts, name, parameter_value)) {
+            if (role != parameter_role::media_type && role != parameter_role::range && !valid_registered_parameter(parts, name, parameter_value, role)) {
                 return false;
             }
             auto& head = heads_[bucket(name)];
@@ -1042,7 +1058,9 @@ bool valid_http_media_type(std::string_view value, http_media_type_use use, std:
     if (use == http_media_type_use::syntax) {
         return parameters.parse(suffix, parts);
     }
-    const auto role = accept ? parameter_role::generated_range : parameter_role::checked_media_type;
+    const auto role = accept                       ? parameter_role::generated_range
+        : use == http_media_type_use::content_type ? parameter_role::checked_media_type
+                                                   : parameter_role::generated_media_type;
     if ((accept || use == http_media_type_use::generated_accept_patch) && !suffix.empty() && http_ascii_equals_ignore_case(parts.type_, "multipart")) {
         // Advertisements constrain only the parameters they actually supply.
         multipart_requirements constraints(parts.subtype_);
@@ -1056,8 +1074,7 @@ bool valid_http_media_type(std::string_view value, http_media_type_use use, std:
     if (use == http_media_type_use::generated_content_type && http_ascii_equals_ignore_case(parts.type_, "text")) {
         const auto delsp = parameters.value_for("delsp");
         if (!delsp.empty()) {
-            return http_ascii_equals_ignore_case(parts.subtype_, "plain") && parameter_is(parameters.value_for("format"), "flowed") &&
-                (parameter_is(delsp, "yes") || parameter_is(delsp, "no"));
+            return http_ascii_equals_ignore_case(parts.subtype_, "plain") && parameter_is(parameters.value_for("format"), "flowed");
         }
     }
     if (!representation) {
@@ -1068,7 +1085,7 @@ bool valid_http_media_type(std::string_view value, http_media_type_use use, std:
     };
     // RFC 7763 §2: Markdown has no default charset.
     if (parts.equals("text", "markdown")) {
-        return nonempty(parameters.value_for("charset"));
+        return !parameters.value_for("charset").empty();
     }
     if (!http_ascii_equals_ignore_case(parts.type_, "message")) {
         return true;
@@ -1109,7 +1126,7 @@ bool valid_generated_accept_query(std::string_view value) noexcept {
             if (multipart) {
                 return multipart->accept(key, argument);
             }
-            return valid_registered_parameter(range, key, argument);
+            return valid_registered_parameter(range, key, argument, parameter_role::generated_range);
         };
         if (!parser.parameters(valid_parameter) || !parser.finish_member()) {
             return false;
