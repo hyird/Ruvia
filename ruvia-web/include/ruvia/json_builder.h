@@ -142,11 +142,8 @@ private:
         std::uint32_t payload_{0};
     };
 
-    struct trusted_object_tag final {};
-
     explicit mutable_json(raw_token token) noexcept :
         storage_(std::move(token)) {}
-    mutable_json(trusted_object_tag, std::unique_ptr<object_type> members) noexcept;
 
     [[nodiscard]] bool owns_model_address(const void* address) const noexcept;
 

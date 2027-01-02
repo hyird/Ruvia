@@ -317,6 +317,9 @@ const char* worker_group::join_rejection() const noexcept {
         if (dispatcher->notifying_shutdown_on_current_thread()) {
             return "cannot join a worker group while notifying one of its members to stop";
         }
+        if (detail::join_dependency<worker_runtime::impl_type>::contains(*member->impl_)) {
+            return "cannot join a worker group from a member failure hook";
+        }
         if (detail::join_dependency<detail::worker_dispatcher>::contains(*dispatcher)) {
             return "cannot join a worker group from a thread one of its members must wait for";
         }
@@ -356,14 +359,12 @@ std::exception_ptr worker_group::join_members(std::exception_ptr primary) noexce
             std::terminate();
         }
     }
-    // Freeze the member failures before selecting or describing any.
+    // A joined member can still accept a failure while a later member drains.
+    // Freeze admission, then join every such hook even with a supplied primary.
     impl_->failure_admission_closed_.store(true, std::memory_order_release);
-    if (primary == nullptr) {
-        for (auto* member : impl_->members_) {
-            if (auto failure = member->recorded_failure(); failure != nullptr) {
-                primary = std::move(failure);
-                break;
-            }
+    for (auto* member : impl_->members_) {
+        if (auto failure = member->recorded_failure(); !primary && failure) {
+            primary = std::move(failure);
         }
     }
     // Collapse equivalent failures from additional workers into one summary line.

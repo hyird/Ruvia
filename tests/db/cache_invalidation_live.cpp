@@ -202,6 +202,18 @@ TEST(Ruvia, db_query_result_cache_memory_live_shared_rows_and_invalidation) {
             rows.select(db_selection::star()).from("records");
             count.select(db_expr::count().as("count")).from("records");
             const auto cached = db.with_cache({});
+            db_query nested;
+            if (driver == db_driver::postgresql) {
+                // Only the nested TABLE reads records; the outer relation stays unchanged.
+                nested.select(db_expr::raw_sql("(SELECT v FROM (TABLE records) AS r)").as("v")).from("pg_catalog.pg_type").limit(1);
+                expect_single_v(co_await cached.query(nested), "before");
+                // The initial database result does not borrow the cached encoding.
+                const auto first_hit = co_await cached.query(nested);
+                const auto second_hit = co_await cached.query(nested);
+                const auto original = first_hit.front().at("v").raw_text();
+                const auto reused = second_hit.front().at("v").raw_text();
+                EXPECT_TRUE(original && reused && original->data() == reused->data());
+            }
             expect_single_v(co_await cached.query(rows), "before");
             const auto held = co_await cached.query(rows);
             const auto [page, total] = co_await cached.query_and_count(rows, count);
@@ -220,6 +232,9 @@ TEST(Ruvia, db_query_result_cache_memory_live_shared_rows_and_invalidation) {
                 (void)co_await tx.execute("UPDATE records SET v = 'after'");
             });
             expect_single_v(co_await std::move(pending), "after");
+            if (driver == db_driver::postgresql) {
+                expect_single_v(co_await cached.query(nested), "after");
+            }
             EXPECT_EQ(co_await read_one(db), "after");
             co_await cache.invalidate_tags({"RECORDS"});
             co_await cache.clear();

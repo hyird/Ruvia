@@ -1320,6 +1320,34 @@ TEST(RuviaDeathTest, worker_runtime_pool_and_group_reject_reentrant_join_without
             EXPECT_THROW(std::rethrow_exception(rejected), std::logic_error);
             EXPECT_TRUE(group.join() == primary && member.state() == state::stopped);
         }
+        // The first member still accepts failure reports while the second
+        // drains. A foreign reporting thread cannot join its own group barrier.
+        {
+            ruvia::worker_runtime first, second;
+            ruvia::worker_group group;
+            const auto failure = std::make_exception_ptr(std::runtime_error("late member failure"));
+            std::binary_semaphore draining{0}, reporting{0};
+            std::atomic_bool settled{false};
+            first.configure({.failure_ = [&group, &reporting, &settled](std::exception_ptr) noexcept {
+                reporting.release();
+                EXPECT_THROW((void)group.join(), std::logic_error);
+                settled.store(true);
+            }});
+            second.configure({.shutdown_ = [&draining, &reporting]() noexcept {
+                draining.release();
+                reporting.acquire();
+            }});
+            group.add(first);
+            group.add(second);
+            std::thread reporter([&first, &failure, &draining] {
+                draining.acquire();
+                EXPECT_EQ(first.state(), state::stopped);
+                EXPECT_TRUE(first.fail(failure));
+            });
+            EXPECT_EQ(group.join(), failure);
+            EXPECT_TRUE(settled.load());
+            reporter.join();
+        }
         // 6. Native join includes TLS teardown after the dispatcher detaches.
         for (const bool launch : {false, true}) {
             struct exit_probe final {

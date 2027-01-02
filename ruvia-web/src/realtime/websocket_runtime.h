@@ -360,7 +360,7 @@ private:
     [[nodiscard]] std::int64_t last_active_ms() const noexcept;
     void finish_write(pong_window_policy pong_window) noexcept;
     void resume_pong_window_on_read_start() noexcept;
-    void track_message_completion() noexcept;
+    void track_message_completion(bool delivered) noexcept;
     void resume_message_clock() noexcept;
     void pause_message_clock() noexcept;
     [[nodiscard]] task<tl::expected<void, std::error_code>> write_owned(websocket_opcode opcode, std::string_view payload, write_operation_lease_type write_lease, bool compress, websocket_write_extent extent, operation_options options);

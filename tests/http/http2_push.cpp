@@ -111,15 +111,29 @@ TEST(Ruvia, http2_push_allows_bodyless_query_with_its_media_type) {
     query.headers_ = fields;
     query.content_ = ruvia::http_request_content_plan::known_length(1);
     EXPECT_TRUE(rejected_with(peers.server_.submit_push_request(parent, query), ruvia::http_submit_status::invalid_message));
+    query.content_ = ruvia::http_request_content_plan::streaming(0);
+    EXPECT_TRUE(rejected_with(peers.server_.submit_push_request(parent, query), ruvia::http_submit_status::invalid_message));
     query.content_ = ruvia::http_request_content_plan::none();
     ASSERT_TRUE(peers.server_.submit_push_request(parent, query));
+    query.content_ = ruvia::http_request_content_plan::known_length(0);
+    const auto empty = peers.server_.submit_push_request(parent, query);
+    ASSERT_TRUE(empty);
+    EXPECT_TRUE(empty->stream_ended());
+    EXPECT_EQ(empty->declared_content_length(), 0U);
+    const auto local = empty->build_request();
+    EXPECT_EQ(local.header("content-length"), "0");
     peers.to_client();
     const auto log = drain_log(peers.client_);
-    ASSERT_EQ(log.pushes_.size(), 1U);
+    ASSERT_EQ(log.pushes_.size(), 2U);
     const auto& request = log.pushes_.front().request_;
     EXPECT_EQ(request.method_, "QUERY");
     ASSERT_EQ(request.headers_.size(), 1U);
     EXPECT_EQ(request.headers_[0].value(), "text/plain");
+    const auto& promised = log.pushes_.back();
+    EXPECT_EQ(promised.promised_stream_id_, empty->stream_id());
+    ASSERT_EQ(promised.request_.headers_.size(), 2U);
+    EXPECT_EQ(promised.request_.headers_[1].name(), "content-length");
+    EXPECT_EQ(promised.request_.headers_[1].value(), "0");
 }
 
 TEST(Ruvia, http2_push_rejects_malformed_query_media_type_in_both_directions) {

@@ -16,12 +16,14 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/model_scalars.h"
+#include "ruvia/utf8.h"
 
 // Owning move-only model containers: ruvia::model_array, ruvia::model_boxed_array,
 // ruvia::model_map_key, and ruvia::model_map.
 
 namespace ruvia {
 
+class mutable_json;
 template <typename t_type>
 class model_array;
 template <typename t_type>
@@ -859,6 +861,13 @@ public:
     template <typename... args_type>
         requires detail::safe_model_arguments<v_type, args_type&&...>
     v_type& insert_or_assign(std::string_view key, args_type&&... args) & RUVIA_LIFETIMEBOUND {
+        // mutable_json exposes this map directly through as_object(). Validate
+        // before consuming the value, even when the caller bypasses set().
+        if constexpr (std::same_as<v_type, mutable_json>) {
+            if (!is_valid_utf8(key)) {
+                throw std::invalid_argument("mutable_json object key must be valid UTF-8");
+            }
+        }
         const auto position = locate_key(key);
         if (position.index_ < entries_.size()) {
             auto prepared = detail::prepare_model_element<v_type>(*this, std::forward<args_type>(args)...);

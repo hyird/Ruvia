@@ -157,17 +157,7 @@ mutable_json::mutable_json(const char* value) :
     mutable_json(value != nullptr ? std::string_view(value) : throw std::invalid_argument("mutable_json string pointer must not be null")) {}
 
 mutable_json::mutable_json(object_type members) :
-    storage_([&members]() -> std::unique_ptr<object_type> {
-        for (const auto& entry : members) {
-            if (!is_valid_utf8(entry.key_.view())) {
-                throw std::invalid_argument("mutable_json object key must be valid UTF-8");
-            }
-        }
-        return std::make_unique<object_type>(std::move(members));
-    }()) {}
-
-mutable_json::mutable_json(trusted_object_tag, std::unique_ptr<object_type> members) noexcept :
-    storage_(std::move(members)) {}
+    storage_(std::make_unique<object_type>(std::move(members))) {}
 
 mutable_json::mutable_json(mutable_json&& other) noexcept :
     storage_(std::move(other.storage_)) {
@@ -217,11 +207,11 @@ mutable_json mutable_json::clone() const {
         return mutable_json(std::move(copy));
     }
     const auto& members = std::get<std::unique_ptr<object_type>>(storage_);
-    return mutable_json(trusted_object_tag{}, std::make_unique<object_type>(members->clone()));
+    return mutable_json(members->clone());
 }
 
 mutable_json mutable_json::object() {
-    return mutable_json(trusted_object_tag{}, std::make_unique<object_type>());
+    return mutable_json(object_type{});
 }
 
 bool mutable_json::owns_model_address(const void* address) const noexcept {
@@ -252,14 +242,14 @@ mutable_json mutable_json::materialize(indexed_json_cursor cursor) {
         return mutable_json(std::move(items));
     }
     if (kind == json_node_kind::object) {
-        auto members = std::make_unique<object_type>();
-        members->reserve(cursor.child_count());
+        object_type members;
+        members.reserve(cursor.child_count());
         const auto add = [&](std::string_view key, indexed_json_cursor child) {
-            members->insert_or_assign(key, materialize(child));
+            members.insert_or_assign(key, materialize(child));
             return true;
         };
         (void)cursor.visit_members(add);
-        return mutable_json(trusted_object_tag{}, std::move(members));
+        return mutable_json(std::move(members));
     }
     if (kind == json_node_kind::number) {
         const auto num = cursor.read_number();
@@ -328,9 +318,6 @@ const mutable_json::array_type& mutable_json::as_array() const& {
 }
 
 mutable_json& mutable_json::set(std::string_view key, mutable_json&& value) & {
-    if (!is_valid_utf8(key)) {
-        throw std::invalid_argument("mutable_json object key must be valid UTF-8");
-    }
     as_object().insert_or_assign(key, std::move(value));
     return *this;
 }

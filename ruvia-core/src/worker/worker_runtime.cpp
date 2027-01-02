@@ -188,6 +188,8 @@ public:
         } hook_guard(*this);
         request_stop();
         // The caller pins the implementation through reentrant owner destruction.
+        // A group join must drain this hook, including its move and destruction.
+        const detail::join_dependency reporting(*this);
         if (auto hook = std::move(hooks_.failure_)) {
             hook(std::move(failure));
         }
@@ -753,7 +755,10 @@ std::exception_ptr worker_runtime::observe_failure() noexcept {
 
 std::exception_ptr worker_runtime::recorded_failure() const noexcept {
     const auto impl = impl_;
-    const std::lock_guard lock(impl->mutex_);
+    std::unique_lock lock(impl->mutex_);
+    impl->condition_.wait(lock, [&impl] {
+        return impl->failure_.hook_settled_on_current_thread();
+    });
     return impl->failure_.error_;
 }
 

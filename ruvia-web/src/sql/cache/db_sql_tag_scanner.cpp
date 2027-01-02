@@ -257,6 +257,7 @@ bool extract_sql_read_tags(std::string_view cursor, std::vector<std::string>& ou
     std::vector<cte_binding> cte_names;
     std::vector<std::size_t> from_depths;
     std::size_t paren_depth = 0;
+    bool at_query_start = true;
 
     auto consume_table_factor = [&]() {
         for (;;) {
@@ -274,6 +275,9 @@ bool extract_sql_read_tags(std::string_view cursor, std::vector<std::string>& ou
                 ++paren_depth;
                 std::string_view inside = cursor;
                 if (is_subquery_starter(next_sql_token(inside, dialect, &ambiguous))) {
+                    // This factor consumed the opening parenthesis before the
+                    // main scan could mark TABLE as a query starter.
+                    at_query_start = true;
                     return;
                 }
                 if (from_depths.empty() || from_depths.back() != paren_depth) {
@@ -288,7 +292,6 @@ bool extract_sql_read_tags(std::string_view cursor, std::vector<std::string>& ou
         }
     };
 
-    bool at_query_start = true;
     sql_token token = next_sql_token(cursor, dialect, &ambiguous);
     while (token.kind_ != sql_token::kind_type::eof) {
         if (token.kind_ == sql_token::kind_type::punct) {

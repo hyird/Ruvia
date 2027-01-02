@@ -239,6 +239,23 @@ TEST(Ruvia, tunnel_and_websocket_idle_completion_timeouts_and_reassembly_budget)
     }
     {
         raw_client c(io, server.endpoint());
+        ASSERT_TRUE(open_ws(c, "/slow-msg") && c.send(masked_frame(0x02, "a")));
+        // Pace fragments with server Pings. Each message takes one heartbeat,
+        // but the uninterrupted series exceeds a single completion deadline.
+        for (unsigned i = 0; i != 10; ++i) {
+            const auto ping = c.read_frame(2s);
+            ASSERT_TRUE(ping && ping->op_ == 0x9U);
+            auto frames = masked_frame(0x8a, ping->payload_) + masked_frame(0x80, "b");
+            if (i != 9) {
+                frames += masked_frame(0x02, "a");
+            }
+            ASSERT_TRUE(c.send(frames));
+            const auto echo = c.read_frame(2s);
+            ASSERT_TRUE(echo && echo->op_ == 2 && echo->payload_ == "ab");
+        }
+    }
+    {
+        raw_client c(io, server.endpoint());
         EXPECT_TRUE(open_ws(c, "/budget-ws"));
         const std::string frag(frag_size, 'f');
         EXPECT_TRUE(c.send(masked_frame(0x02, frag)) && c.send(masked_frame(0x80, frag)));

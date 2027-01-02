@@ -430,11 +430,13 @@ void websocket_runtime_core::heartbeat_tick(std::int64_t now) noexcept {
     }
 }
 
-void websocket_runtime_core::track_message_completion() noexcept {
+void websocket_runtime_core::track_message_completion(bool delivered) noexcept {
     if (!liveness_clock_.options().message_completion_timeout_.has_value()) {
         return;
     }
-    const bool pending = protocol_.message_pending();
+    // After delivery, pending bytes belong to the next message. Its budget
+    // starts on the next read, not at the first fragment of this one.
+    const bool pending = !delivered && protocol_.message_pending();
     liveness_clock_.track_message_completion(pending, pending ? steady_stamp_ms() : 0);
 }
 
@@ -544,7 +546,7 @@ task<tl::expected<std::optional<websocket_message>, std::error_code>> websocket_
                     if (auto polled = protocol_.next_event()) {
                         event.emplace(std::move(*polled));
                     }
-                    track_message_completion();
+                    track_message_completion(event && event->message());
                     if (event.has_value()) {
                         const auto* close_event = event->close();
                         const bool ending = close_event != nullptr || event->protocol_error() != nullptr || event->transport_end() != nullptr;

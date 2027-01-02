@@ -319,6 +319,10 @@ TEST(Ruvia, MutableJsonAndRfc7396MergePatch) {
     EXPECT_THROW((void)ruvia::mutable_json(std::string("\xE2\x82", 2)), std::invalid_argument);
     auto invalid_key_obj = ruvia::mutable_json::object();
     EXPECT_THROW((void)invalid_key_obj.set(std::string_view("bad\xFF", 4), 1), std::invalid_argument);
+    ruvia::mutable_json item(42);
+    EXPECT_THROW((void)invalid_key_obj.as_object().insert_or_assign("bad\xFF", std::move(item)), std::invalid_argument);
+    EXPECT_EQ(item.to_json_string(), "42");
+    EXPECT_EQ(invalid_key_obj.to_json_string(), "{}");
 }
 
 TEST(Ruvia, JsonRejectDuplicateKeysOption) {

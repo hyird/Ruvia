@@ -187,8 +187,10 @@ namespace {
 }  // namespace
 
 bool binary_request_plan::prepare_push(std::uint64_t limit, http_request_target_policy target_policy) noexcept {
-    return authority_ && !request_.protocol_ && request_.content_.without_content() &&
-        prepare(limit, target_policy, http_submit_status::accepted) == http_submit_status::accepted &&
+    // RFC 9113 §8.4: a promise has neither content nor trailers. An
+    // explicit zero length ends with the head, unlike streaming(0).
+    return authority_ && !request_.protocol_ &&
+        prepare(limit, target_policy, http_submit_status::accepted) == http_submit_status::accepted && ends_with_head_ &&
         can_promise_request(request_.method_.view(), *authority_, request_.headers_, request_.field_source_ == http_request_field_source::generated ? http_field_list_role::sender : http_field_list_role::recipient);
 }
 
@@ -336,6 +338,10 @@ http_stream_request_head_event http_stream_request_head_access::build_outbound_p
         if (kind == http_field_kind::host) {
             event.host_index_ = static_cast<std::uint16_t>(event.headers_.size() - 1);
         }
+    }
+    if (plan.declared_length_) {
+        event.snapshot_.declared_content_length_ = plan.declared_length_;
+        event.headers_.append("content-length", plan.content_length());
     }
     event.synthesize_host_ = !event.has_host() && !authority.empty() && binary_authority_can_supply_host(request.scheme_, authority);
     return event;
