@@ -166,6 +166,7 @@ public:
     }
 
     [[nodiscard]] failure_result fail(std::exception_ptr failure) noexcept {
+        const async_caller_guard pending(*this);
         const auto result = record_failure(failure, failure_delivery::notify_hook);
         if (!result.recorded_) {
             if (result.previous_) {
@@ -301,6 +302,7 @@ public:
             return;
         }
         const auto self = shared_from_this();
+        const async_caller_guard pending(*this);
         const bool dispatch = begin_stop(std::this_thread::get_id());
         if (dispatch) {
             // Publish independent stop before shutdown listeners can reenter
@@ -357,8 +359,7 @@ public:
         thread_local const detail::join_dependency native_join(*owner.dispatcher_);
         // Shutdown hooks and TLS destructors must not join a caller whose
         // root is waiting for this native thread to exit.
-        thread_local const auto callers = detail::pending_wakes::from_member<&impl_type::has_async_caller>(owner);
-        thread_local const detail::join_dependency pending(callers);
+        thread_local const async_caller_guard pending(owner);
         // The borrowed pool outlives the runtime. Keep its join exclusion
         // through shutdown and TLS teardown without restoring worker affinity.
         if (const auto* pool = owner.dispatcher_->blocking_pool()) {
@@ -451,6 +452,18 @@ public:
         return contains_caller(join_.async_waiters_, worker);
     }
 
+    // The native join also waits for launch, stop dispatch and failure hooks
+    // on foreign threads. An async caller can arrive during any of them, so
+    // check the live waiter list rather than snapshotting it at entry.
+    struct async_caller_guard final {
+        explicit async_caller_guard(const impl_type& owner) noexcept :
+            callers_(detail::pending_wakes::from_member<&impl_type::has_async_caller>(owner)),
+            pending_(callers_) {}
+
+        detail::pending_wakes callers_;
+        detail::join_dependency<detail::pending_wakes> pending_;
+    };
+
     static void complete_async_join(std::shared_ptr<impl_type> owner, const std::exception_ptr& failure) noexcept {
         async_join_awaiter* waiters;
         {
@@ -517,8 +530,7 @@ public:
 
     void join() {
         check_join_dependencies();
-        const auto callers = detail::pending_wakes::from_member<&impl_type::has_async_caller>(*this);
-        const detail::join_dependency pending(callers);
+        const async_caller_guard pending(*this);
         request_stop();
         detail::runtime_thread joining_thread;
         bool drain_unstarted = false;
@@ -701,6 +713,7 @@ bool worker_runtime::start() {
     impl->state_.store(worker_runtime_state::running, std::memory_order_release);
     lock.unlock();
     const detail::join_dependency launch(*impl->dispatcher_);
+    const impl_type::async_caller_guard pending(*impl);
     detail::runtime_thread thread;
     std::exception_ptr failure;
     try {
@@ -771,6 +784,7 @@ void worker_runtime::dispatch_group_stop() noexcept {
         // Retirement publication can itself reenter join after the observer
         // passes have finished but before the loop has a retirement wakeup.
         const detail::join_dependency notification(*impl_->dispatcher_);
+        const impl_type::async_caller_guard pending(*impl_);
         impl_->dispatcher_->notify_stopping(true);
     }
 }

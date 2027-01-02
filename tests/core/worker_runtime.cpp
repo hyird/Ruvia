@@ -1358,6 +1358,50 @@ TEST(RuviaDeathTest, worker_runtime_pool_and_group_reject_reentrant_join_without
             EXPECT_TRUE(caller.worker().accepting());
             EXPECT_EQ(group.join(), nullptr);
         }
+        // A foreign lifecycle callback may already be running when the
+        // caller starts async_join. It must not synchronously join that caller.
+        enum class dispatch {
+            stop,
+            group_stop,
+            failure,
+        };
+        for (const auto mode : {dispatch::stop, dispatch::group_stop, dispatch::failure}) {
+            ruvia::worker_runtime caller, target;
+            ruvia::worker_group group;
+            ASSERT_TRUE(caller.start());
+            std::optional<ruvia::root_task<void>> result;
+            std::binary_semaphore suspended{0};
+            const auto check = [&caller, &target, &result, &suspended]() noexcept {
+                result.emplace(caller.worker().submit(target.async_join(caller.worker())).take_value());
+                // FIFO: the next post cannot run until async_join has suspended.
+                ASSERT_TRUE(caller.worker().post([&suspended] {
+                    suspended.release();
+                }).accepted());
+                suspended.acquire();
+                EXPECT_THROW(caller.join(), std::logic_error);
+            };
+            if (mode == dispatch::failure) {
+                target.configure({.failure_ = [&check](std::exception_ptr) noexcept {
+                    check();
+                }});
+                EXPECT_TRUE(target.fail(std::make_exception_ptr(std::runtime_error("external failure"))));
+            } else {
+                const auto observer = ruvia::make_worker_wait_state<callback_stop_observer>(target.worker(), check);
+                if (mode == dispatch::group_stop) {
+                    group.add(target);
+                    group.request_stop();
+                } else {
+                    target.request_stop();
+                }
+            }
+            ASSERT_TRUE(result.has_value());
+            std::move(*result).take_value();
+            EXPECT_TRUE(caller.worker().accepting());
+            if (mode == dispatch::group_stop) {
+                EXPECT_EQ(group.join(), nullptr);
+            }
+            caller.join();
+        }
         // 2. Concurrent shutdown notification rejects join() on member.
         {
             ruvia::worker_runtime first, second;
