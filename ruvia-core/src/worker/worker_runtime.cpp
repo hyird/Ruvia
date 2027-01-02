@@ -780,12 +780,12 @@ void worker_runtime::prepare_group_stop() noexcept {
 }
 
 void worker_runtime::dispatch_group_stop() noexcept {
-    if (std::exchange(impl_->group_.shutdown_claimed_, false)) {
+    if (impl_->group_.shutdown_claimed_) {
         // Retirement publication can itself reenter join after the observer
         // passes have finished but before the loop has a retirement wakeup.
         const detail::join_dependency notification(*impl_->dispatcher_);
-        const impl_type::async_caller_guard pending(*impl_);
         impl_->dispatcher_->notify_stopping(true);
+        impl_->group_.shutdown_claimed_ = false;
     }
 }
 
@@ -849,11 +849,13 @@ worker_runtime_state worker_runtime::state() const noexcept {
 
 namespace detail {
 
-struct worker_runtime_access final {
-    [[nodiscard]] static asio::io_context& io_context(worker_runtime& runtime) noexcept {
-        return runtime.impl_->io_context_;
-    }
-};
+asio::io_context& worker_runtime_access::io_context(worker_runtime& runtime) noexcept {
+    return runtime.impl_->io_context_;
+}
+
+bool worker_runtime_access::pending_stop_depends_on(const worker_runtime& runtime, const worker_dispatcher& caller) noexcept {
+    return runtime.impl_->group_.shutdown_claimed_ && runtime.impl_->has_async_caller(caller);
+}
 
 }  // namespace detail
 

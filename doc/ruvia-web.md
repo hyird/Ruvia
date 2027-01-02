@@ -609,7 +609,7 @@ ruvia::task<void> serve(ruvia::worker_ref worker, ruvia::stop_token stop) {
 
 同一服务部署在调用方拥有的多个 Worker 上。同步配置无需驱动循环；异步控制挂起时不阻塞成员循环并在显式 caller worker（可为成员）恢复；须驱动存活循环直到 shutdown 完成。`request_stop()` 从不停止调用方循环；任一成员退役停止整组。只有 `start()` 会在准备监听前依次构造回调，并在返回或抛错前销毁工厂。每个成员须设置相同的回调成员（比较有无，不比较目标），否则抛 `std::invalid_argument`；共享的线程安全目标仍受支持。工厂抛出时启动失败并关闭全部成员，已构造的回调像 shutdown 时一样在会话后于各自 Worker 退役。同一监听的 TLS 票据密钥、QUIC secret 与 CID 目录在组内共享；Windows 共用一个原生 acceptor。
 
-全部成员准备好后才开放准入。`adopt` 显式指定目标，拒绝时也接管 socket。`worker(i)` 越界抛 `std::out_of_range`。
+全部成员准备好后才开放准入。启动失败时，`start()` 等待全部成员关闭后重抛首个失败，回滚中的其他错误只作诊断，不覆盖原异常。`adopt` 显式指定目标，拒绝时也接管 socket。`worker(i)` 越界抛 `std::out_of_range`。
 
 ```cpp
 ruvia::worker_pool runtime({.worker_count_ = 2});
@@ -4083,8 +4083,8 @@ host.install(ruvia::use_db(ruvia::db_registration_config{
 - `get_shared`：同步快照，不进行远程 I/O；默认返回 `std::nullopt`。支持的存储在未命中时仍返回包含代际的快照
 - `get`：任务启动时读取快照；未命中时 `value_` 为空指针，代际仍有效
 - `remove`：删除指定缓存键
-- `remove_many`：批量删除多个缓存键（默认顺序调用 `remove`，内存与 Redis 存储覆写为批量操作）
-- `clear_prefix`：删除所有以 `prefix` 开头的缓存条目
+- `remove_many`：批量删除多个缓存键。内存存储逐键检查取消和超时，已删除的键不会回滚。
+- `clear_prefix`：按字面前缀删除缓存条目。Redis 存储在每次扫描和删除后检查取消和超时，整个操作共用一个时限；失败不撤销已完成的删除。
 - `accepts_entry_size`：判断存储能否安全写入并连同 `generation_count` 个代际读回 `size` 字节条目，返回 `false` 时跳过写入但不使查询失败
 - `compare_and_set`：唯一的缓存写入虚方法：仅当全部 `expected_generations` 与存储当前代际号一致时原子写入；失配返回 `false`
 - `make_redis_query_cache_store`：仅 `RUVIA_ENABLE_REDIS`：创建内置 Redis 查询缓存存储，借用所属 Worker 上的 `redis`。批量递增前先检查所有代际值及重复键的累计增量，避免遇到无效值或整数溢出时只更新部分标签。默认持久模式（`std::nullopt`）在递增时清除遗留 TTL，Redis ACL 需允许 `PERSIST`。仅在明确需要不活跃标签过期时才传入显式 `generation_ttl`。

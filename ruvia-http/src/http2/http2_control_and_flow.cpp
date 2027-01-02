@@ -355,8 +355,7 @@ http_submit_status http2_connection::begin_drain() {
     }
     engine.check_nghttp2(nghttp2_submit_shutdown_notice(engine.session_.get()));
     engine.drain_.mark_local_draining();
-    const auto limit = engine.last_peer_stream_id_ + std::uint64_t{2} * engine.local_settings_.max_concurrent_streams_;
-    engine.round_trip_stream_limit_ = static_cast<std::uint32_t>((std::min<std::uint64_t>)(limit, detail::http2_max_stream_id));
+    engine.round_trip_streams_remaining_ = engine.local_settings_.max_concurrent_streams_;
     // Flush GOAWAY before PING: nghttp2 orders queued PINGs ahead of GOAWAY.
     engine.flush_session();
     engine.check_nghttp2(nghttp2_submit_ping(engine.session_.get(), NGHTTP2_FLAG_NONE, reinterpret_cast<const std::uint8_t*>(detail::http2_drain_ping_payload.data())));

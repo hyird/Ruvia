@@ -64,6 +64,12 @@ struct attached_context final {
     std::vector<std::weak_ptr<worker_stop_listener>> stop_listeners_;
 };
 
+struct worker_runtime_access final {
+    [[nodiscard]] static asio::io_context& io_context(worker_runtime& runtime) noexcept;
+    // Only the winning group stop dispatcher may inspect its outstanding claims.
+    [[nodiscard]] static bool pending_stop_depends_on(const worker_runtime& runtime, const worker_dispatcher& caller) noexcept;
+};
+
 // Both pool members and standalone runtimes own their gate, never the reverse.
 // The owner joins before retiring its hooks; only failure reports can arrive later.
 struct borrowed_runtime final {

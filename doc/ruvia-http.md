@@ -1951,7 +1951,7 @@ HTTP/1 请求和响应头解析器按顺序合并同名 `Transfer-Encoding` 字�
 | `last`（3） | 最后一块（part 结束）。 |
 
 - **Part 首部语法**：接收时允许字段名与冒号之间的 SP / HTAB，不允许字段名内部空白；此规则不适用于 HTTP 消息头（RFC 5322 §§4、4.5.8）。`Content-Type` 和 `Content-Disposition` 接受词法单元之间的 MIME 注释（RFC 2183 §2）；引号内的括号和分号仍是参数内容。
-- **传输编码**：一次性和流式解析都保留正文原始字节，不做 MIME 解码。未知编码按 `application/octet-stream` 交付。显式指定已知编码时，`multipart/*`、`message/rfc822` 和 `message/http` 仅接受 `7bit`、`8bit`、`binary`，`message/bhttp` 仅接受 `8bit`、`binary`（RFC 2045 §6.4、RFC 2046 §§5.1–5.2、RFC 9112 §10.1、RFC 9292 §7）。
+- **传输编码**：一次性和流式解析都保留正文原始字节，不做 MIME 解码。未知编码按 `application/octet-stream` 交付。显式指定已知编码时，`multipart/*`、`message/rfc822`、`message/http`、`message/sip` 和 `message/sipfrag` 仅接受 `7bit`、`8bit`、`binary`，`message/bhttp` 仅接受 `8bit`、`binary`（RFC 2045 §6.4、RFC 6532 §3.5、RFC 2046 §§5.1–5.2、RFC 9112 §10.1、RFC 9292 §7）。
 - **其他 `message/*` 子类型**：`partial`、`external-body`、`delivery-status`、`tracking-status`、`feedback-report` 和 `disposition-notification` 仅允许 `7bit`；`global-delivery-status` 和 `global-disposition-notification` 允许 `8bit`、`base64`、`quoted-printable`。这些限制不适用于 `message/global`（RFC 3464 §2.1、RFC 3886 §3.1、RFC 5965 §7.1、RFC 8098 §3.1、RFC 6533 §§6.4–6.5、RFC 6532 §3.5）。
 - **前言**：首个合法分隔符之前的行按 MIME 前言忽略（RFC 2046 §5.1.1），包括仅与边界同前缀的行。
 
@@ -4411,7 +4411,7 @@ DATA 提交（双角色）：
 
 排空与终止（排空查询词汇的跨协议定义见 [11.1.4](#api-http-multiplexed-stream-h)）：
 
-- `begin_drain()`：优雅排空（RFC 9113 §6.8）。服务端先发送 `GOAWAY(2^31-1, NO_ERROR)` 与一个 PING，在收到该 PING 的 ACK 或调用 `finish_drain()` 之前继续接纳在途请求。往返期间的流号上界为开始排空时的最后对端流号加 `2 * max_concurrent_streams_`（默认 128 条流的跨度），最高为 `2^31-1`，跳号也占用跨度。首个越界请求收到 `RST_STREAM(REFUSED_STREAM)`，并立即触发最终 GOAWAY。客户端或已收到对端 GOAWAY 的服务端直接进入最终排空。客户端发出 GOAWAY 后到达的 PUSH_PROMISE 被丢弃。幂等，连接错误后返回 `closed`。
+- `begin_drain()`：优雅排空（RFC 9113 §§5.1.1、6.8）。服务端先发送 `GOAWAY(2^31-1, NO_ERROR)` 与一个 PING，在收到该 PING 的 ACK 或调用 `finish_drain()` 之前继续接纳在途请求。往返期间最多允许新开 `max_concurrent_streams_` 条请求流（以排空开始时的设置为准），跳过的流号不占额度，关闭流也不返还额度。首个超额请求收到 `RST_STREAM(REFUSED_STREAM)`，并立即触发最终 GOAWAY。客户端或已收到对端 GOAWAY 的服务端直接进入最终排空。客户端发出 GOAWAY 后到达的 PUSH_PROMISE 被丢弃。幂等，连接错误后返回 `closed`。
 - `finish_drain()`：立即发送带最后对端流号的 `GOAWAY(NO_ERROR)`，不再处理更高流号；未开始排空时直接进入最终排空。可在往返等待达到所有者时限，或对端输入已结束时调用。收到合法对端 GOAWAY 时自动回送最终 GOAWAY。显式调用记录本端主动排空，最终 GOAWAY 已排队时不重复发送；连接错误后返回 `closed`。
 - `terminate(error)`：立即关闭（RFC 9113 §6.8）：排队携带 `error` 与最后已处理对端流号的 GOAWAY，丢弃之后全部入站帧，`connection_error()` 报告 `error`（`no_error` 亦然）；仍打开的流不再有协议进展，后续提交返回 `closed`；也结束进行中的优雅排空。连接已出错时为空操作并保留原错误码。所有者在写完输出后关闭传输。
 - `local_draining()`：本端已开始自身排空（`begin_drain()` / `finish_drain()`）。

@@ -508,12 +508,11 @@ task<void> http_server_group_state::start_owned(std::shared_ptr<http_server_grou
         failure = std::current_exception();
     }
     if (failure) {
-        self->close();
+        // Publish the startup error before rollback can fail on another
+        // worker. An earlier member failure still takes precedence.
+        self->record_failure(failure);
         co_await self->join_closed(caller);
-        if (const auto fatal = self->observe_failure()) {
-            std::rethrow_exception(fatal);
-        }
-        std::rethrow_exception(failure);
+        std::rethrow_exception(self->observe_failure());
     }
 }
 

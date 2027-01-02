@@ -85,7 +85,13 @@ int http2_engine::begin_request_headers(const nghttp2_frame& frame) {
     discard_idle_priorities_before(stream_id);
     const auto still_idle = idle_priorities_.size() - static_cast<std::size_t>(!idle_priorities_.empty() && idle_priorities_.back().stream_id_ == stream_id);
     const bool priority_limit = still_idle != 0 && active_peer_request_streams_ + still_idle >= local_setting(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS);
-    const bool beyond_round_trip = drain_.awaiting_round_trip() && stream_id > round_trip_stream_limit_;
+    // Count in-flight openings, not the distance between IDs: skipped IDs
+    // are closed without ever opening a stream (RFC 9113 §§5.1.1, 6.8).
+    const bool awaiting_round_trip = drain_.awaiting_round_trip();
+    const bool beyond_round_trip = awaiting_round_trip && round_trip_streams_remaining_ == 0;
+    if (awaiting_round_trip && !beyond_round_trip) {
+        --round_trip_streams_remaining_;
+    }
     auto* stream = beyond_round_trip || drain_.drain_final() || priority_limit ? nullptr : streams_.create(stream_id);
     if (stream == nullptr) {
         // RFC 9113 §8.7: refused before any processing; the client may

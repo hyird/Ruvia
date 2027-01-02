@@ -354,8 +354,8 @@ TEST(Ruvia, http2_server_graceful_drain_ping_ack_stream_bound_and_peer_goaway) {
         EXPECT_EQ(feed_wire(server, make_frame(ruvia::http2_frame_type::headers, flag_end_headers | flag_end_stream, 5, request_block("GET", "/"))), ruvia::http2_feed_status::accepted);
         EXPECT_FALSE(server.next_event() || !take_frames(server).empty() || server.connection_error());
     }
-    // 2. The round trip admits at most one configured window of new stream IDs.
-    for (const std::uint32_t limit : {1U, 128U}) {
+    // 2. The round trip admits one window of requests even if IDs are skipped.
+    for (const auto& [limit, stride] : {std::pair{1U, 2U}, std::pair{128U, 2U}, std::pair{2U, 8U}}) {
         auto server = ruvia::http2_connection::server({.settings_ = {.max_concurrent_streams_ = limit}});
         ASSERT_EQ(feed_wire(server, opening_wire()), ruvia::http2_feed_status::accepted);
         (void)take_frames(server);
@@ -363,7 +363,7 @@ TEST(Ruvia, http2_server_graceful_drain_ping_ack_stream_bound_and_peer_goaway) {
         (void)take_frames(server);
         const auto block = request_block("GET", "/");
         std::uint32_t id = 1;
-        for (; id < 2 * limit; id += 2) {
+        for (; id < stride * limit; id += stride) {
             ASSERT_EQ(feed_wire(server, make_frame(ruvia::http2_frame_type::headers, flag_end_headers | flag_end_stream, id, block)), ruvia::http2_feed_status::accepted);
             ASSERT_TRUE(take_request_head(server).has_value());
             ASSERT_EQ(submit_buffered_response(server, id, ruvia::http_response{}), ruvia::http_submit_status::accepted);
@@ -374,7 +374,7 @@ TEST(Ruvia, http2_server_graceful_drain_ping_ack_stream_bound_and_peer_goaway) {
         ASSERT_EQ(feed_wire(server, make_frame(ruvia::http2_frame_type::headers, flag_end_headers | flag_end_stream, id, block)), ruvia::http2_feed_status::accepted);
         EXPECT_TRUE(server.drain_final() && !server.next_event());
         const auto f = take_frames(server);
-        EXPECT_EQ(goaway_last_stream_ids(f), std::vector<std::uint32_t>{2 * limit - 1});
+        EXPECT_EQ(goaway_last_stream_ids(f), std::vector<std::uint32_t>{id - stride});
         EXPECT_TRUE(has_frame(f, ruvia::http2_frame_type::rst_stream, id));
     }
     // 3. Peer GOAWAY finalizes server drain at once without PING (whether round-trip started or not).

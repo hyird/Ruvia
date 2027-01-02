@@ -169,7 +169,7 @@ public:
     std::optional<http2_error_code> connection_error_;
     http_drain_state drain_;
     bool peer_goaway_failed_{false};
-    std::uint32_t round_trip_stream_limit_{0};
+    std::uint32_t round_trip_streams_remaining_{0};
     const http2_settings local_settings_;
     std::uint32_t pending_local_max_concurrent_streams_;
     http_connection_role role_;

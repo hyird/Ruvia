@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "event_loop/failure_description.h"
+#include "event_loop/worker_loop_gate.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/worker_runtime.h"
 #include "task/join_dependency.h"
@@ -287,9 +288,23 @@ void worker_group::request_stop() noexcept {
             member->prepare_group_stop();
         }
     }
-    const detail::join_dependency notification(*impl_);
-    for (auto* member : impl_->members_) {
-        member->dispatch_group_stop();
+    {
+        const detail::join_dependency notification(*impl_);
+        // An observer can block retirement of every later member. Their
+        // async join callers can arrive while that observer is running.
+        const auto contains = [this](const detail::worker_dispatcher& caller) noexcept {
+            for (const auto* member : impl_->members_) {
+                if (detail::worker_runtime_access::pending_stop_depends_on(*member, caller)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        const detail::pending_wakes callers(contains);
+        const detail::join_dependency pending(callers);
+        for (auto* member : impl_->members_) {
+            member->dispatch_group_stop();
+        }
     }
     const std::lock_guard lock(impl_->mutex_);
     impl_->stop_dispatching_ = false;

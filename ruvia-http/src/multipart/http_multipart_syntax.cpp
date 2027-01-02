@@ -950,13 +950,17 @@ bool valid_mime_media_type(std::string_view value, const multipart_boundary& enc
     if (text) {
         return optional_parameter("charset", valid_text_charset);
     }
-    if (is_sip_message(type, subtype)) {
+    // RFC 2045 §6.4, updated by RFC 6532 §3.5: these legacy composite
+    // subtypes do not opt into base64 or quoted-printable. application/http
+    // is not a composite MIME type.
+    const bool sip = is_sip_message(type, subtype);
+    if (encoding == mime_transfer_encoding::encoded && message && (sip || is("http") || is("rfc822"))) {
+        return false;
+    }
+    if (sip) {
         return optional_parameter("version", valid_sip_version);
     }
     if (is("http") && (message || http_ascii_equals_ignore_case(type, "application"))) {
-        if (message && encoding == mime_transfer_encoding::encoded) {
-            return false;
-        }
         message_parameter version, kind;
         return collect_mime_parameters(value, {{"version", version}, {"msgtype", kind}}) &&
             (version.count_ == 0 || valid_encapsulated_version(version.begin_value())) &&
@@ -976,13 +980,9 @@ bool valid_mime_media_type(std::string_view value, const multipart_boundary& enc
         return true;
     }
     using mechanism = mime_transfer_encoding;
-    // RFC 2046 §5.2.1 and RFC 9292 §7.
-    const bool eight_bit_or_binary = *encoding == mechanism::eight_bit || *encoding == mechanism::binary;
-    if (is("rfc822")) {
-        return *encoding == mechanism::seven_bit || eight_bit_or_binary;
-    }
+    // RFC 9292 §7.
     if (is("bhttp")) {
-        return eight_bit_or_binary;
+        return *encoding == mechanism::eight_bit || *encoding == mechanism::binary;
     }
     // RFC 3464 §2.1, RFC 3886 §3.1, RFC 5965 §7.1 and RFC 8098 §3.1.
     if (is("delivery-status") || is("tracking-status") || is("feedback-report") || is("disposition-notification")) {

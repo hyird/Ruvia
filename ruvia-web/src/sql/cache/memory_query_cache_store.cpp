@@ -236,11 +236,7 @@ public:
     }
 
     task<void> remove_many(std::vector<std::string> keys, operation_options options) override {
-        return run(cache_, std::move(options), [keys = std::move(keys)](memory_cache& cache) {
-            for (const auto& key : keys) {
-                cache.remove(key);
-            }
-        });
+        return remove_batch(cache_, std::move(keys), std::move(options));
     }
 
     task<void> clear_prefix(std::string prefix, operation_options options) override {
@@ -279,6 +275,18 @@ public:
     }
 
 private:
+    static task<void> remove_batch(std::shared_ptr<memory_cache> cache, std::vector<std::string> keys, operation_options options) {
+        // Each removal takes its own shard lock. A stop or deadline can
+        // become visible between keys, including during the final removal.
+        const operation_deadline deadline(options.timeout_);
+        detail::check_cache_operation(options, deadline);
+        for (const auto& key : keys) {
+            cache->remove(key);
+            detail::check_cache_operation(options, deadline);
+        }
+        co_return;
+    }
+
     std::shared_ptr<memory_cache> cache_;
     std::size_t max_entry_bytes_;
 };

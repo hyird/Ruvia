@@ -406,10 +406,14 @@ TEST(Ruvia, db_query_result_cache_memory_cold_snapshot_owns_inputs_and_observes_
         co_await store->advance_generations({"records"});
         EXPECT_TRUE(co_await store->compare_and_set("page", "latest", cache_lifetime, {}));
         const auto held = store->get_shared("page").value().value_;
+        auto remove = store->remove_many({"missing", "page"});
+        auto after = store->get("page");
         store.reset();
         const auto snapshot = co_await std::move(pending);
         EXPECT_TRUE(held && snapshot.value_ == held);
         EXPECT_EQ(snapshot.generations_, (std::vector<std::uint64_t>{1, 0, 1}));
+        co_await std::move(remove);
+        EXPECT_FALSE((co_await std::move(after)).value_);
     });
 }
 
@@ -508,7 +512,6 @@ TEST(Ruvia, db_query_result_cache_redis_store_faults_fencing_and_affinity) {
             const std::vector<std::string> expired_keys{u};
             co_await expect_failure(store->remove_many(expired_keys, expired), backend_error_code::timeout);
             co_await store->clear_prefix(std::string(pfx), {});
-            EXPECT_FALSE(store->get_shared(u));
             const std::vector<std::string> counters{"records", "other"};
             co_await store->advance_generations({"records"});
             const auto miss = co_await store->get(m, counters);

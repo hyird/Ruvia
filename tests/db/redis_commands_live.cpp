@@ -244,6 +244,34 @@ TEST(Ruvia, redis_shared_and_pipelined_binary_payloads_against_live_redis) {
 }
 
 #ifdef RUVIA_ENABLE_DATABASE
+TEST(Ruvia, redis_query_cache_clear_prefix_observes_cold_cancellation_and_literal_keys) {
+    using namespace ruvia;
+    with_live_redis_commands([](redis_client& connected) -> task<void> {
+        const auto redis = connected.executor();
+        const auto store = make_redis_query_cache_store(redis);
+        const auto base = test::isolated_name("ruvia:clear:");
+        const auto prefix = base + "*:";
+        const auto key = prefix + "one";
+        const auto other = base + "other:one";
+        EXPECT_TRUE((co_await redis.set(key, "selected")).applied());
+        EXPECT_TRUE((co_await redis.set(other, "other")).applied());
+
+        stop_source stop;
+        auto pending = store->clear_prefix(prefix, {.stop_token_ = stop.token()});
+        stop.request_stop();
+        try {
+            co_await std::move(pending);
+            ADD_FAILURE() << "cancelled prefix removal completed";
+        } catch (const db_error& error) {
+            EXPECT_EQ(error.code(), backend_error_code::cancelled);
+        }
+        EXPECT_EQ(co_await redis.get(key), "selected");
+        co_await store->clear_prefix(prefix);
+        EXPECT_FALSE(co_await redis.get(key));
+        EXPECT_EQ(co_await redis.get_del(other), "other");
+    });
+}
+
 TEST(Ruvia, redis_query_cache_generation_batch_rejects_partial_advances) {
     using namespace ruvia;
     with_live_redis_commands([](redis_client& connected) -> task<void> {

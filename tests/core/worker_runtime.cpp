@@ -1363,10 +1363,12 @@ TEST(RuviaDeathTest, worker_runtime_pool_and_group_reject_reentrant_join_without
         enum class dispatch {
             stop,
             group_stop,
+            earlier_member_stop,
             failure,
         };
-        for (const auto mode : {dispatch::stop, dispatch::group_stop, dispatch::failure}) {
+        for (const auto mode : {dispatch::stop, dispatch::group_stop, dispatch::earlier_member_stop, dispatch::failure}) {
             ruvia::worker_runtime caller, target;
+            std::optional<ruvia::worker_runtime> earlier;
             ruvia::worker_group group;
             ASSERT_TRUE(caller.start());
             std::optional<ruvia::root_task<void>> result;
@@ -1386,8 +1388,11 @@ TEST(RuviaDeathTest, worker_runtime_pool_and_group_reject_reentrant_join_without
                 }});
                 EXPECT_TRUE(target.fail(std::make_exception_ptr(std::runtime_error("external failure"))));
             } else {
-                const auto observer = ruvia::make_worker_wait_state<callback_stop_observer>(target.worker(), check);
-                if (mode == dispatch::group_stop) {
+                if (mode == dispatch::earlier_member_stop) {
+                    group.add(earlier.emplace());
+                }
+                const auto observer = ruvia::make_worker_wait_state<callback_stop_observer>(earlier ? earlier->worker() : target.worker(), check);
+                if (mode != dispatch::stop) {
                     group.add(target);
                     group.request_stop();
                 } else {
@@ -1397,7 +1402,7 @@ TEST(RuviaDeathTest, worker_runtime_pool_and_group_reject_reentrant_join_without
             ASSERT_TRUE(result.has_value());
             std::move(*result).take_value();
             EXPECT_TRUE(caller.worker().accepting());
-            if (mode == dispatch::group_stop) {
+            if (mode == dispatch::group_stop || earlier) {
                 EXPECT_EQ(group.join(), nullptr);
             }
             caller.join();

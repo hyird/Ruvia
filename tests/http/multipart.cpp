@@ -457,6 +457,8 @@ TEST(Ruvia, multipart_message_transfer_encoding_depends_on_subtype) {
         expect_both_fail(wire(type, "binary"), options, http_status::bad_request, {}, "multipart_invalid_part_headers", true);
         expect_both_parsers(wire(type, "x-custom"), options, std::array{expected_part{"message", "data", std::nullopt, "application/octet-stream"}});
     }
+    check("Message/SIP; version=2.0", "binary", "base64");
+    check("message/sipfrag; version*0=2.; version*1=0", "binary", "quoted-printable");
     check("message/bhttp", "8bit", "7bit");
     check("message/bhttp", "binary", "quoted-printable");
     for (const auto type : {"message/delivery-status", "message/tracking-status", "message/feedback-report", "message/disposition-notification"}) {

@@ -109,9 +109,7 @@ task<void> clear_redis_pattern(redis_executor redis, std::string prefix, operati
         do {
             std::optional<redis_scan_result> result;
             result.emplace(co_await redis.with_options(remaining_cache_options(options, deadline_value)).scan({.cursor_ = cursor, .match_ = std::string_view(pattern), .count_ = 256}));
-            if (deadline_value.expired()) {
-                throw_db_cache_timeout();
-            }
+            check_cache_operation(options, deadline_value);
             cursor = result->next_cursor();
             if (!result->entries().empty()) {
                 // A malformed SCAN page must never turn into an unrelated DEL.
@@ -124,9 +122,7 @@ task<void> clear_redis_pattern(redis_executor redis, std::string prefix, operati
                 auto deletion = start_redis_delete_batch(redis, result->entries(), remaining_cache_options(options, deadline_value));
                 result.reset();
                 check_delete_count(co_await std::move(deletion), requested);
-                if (deadline_value.expired()) {
-                    throw_db_cache_timeout();
-                }
+                check_cache_operation(options, deadline_value);
             }
         } while (cursor);
     } catch (const redis_error& error) {

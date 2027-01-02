@@ -532,6 +532,35 @@ TEST(Ruvia, independent_hosts_retire_failed_and_interrupted_capabilities_without
     EXPECT_EQ(rt.call0(return_42()), 42);
 }
 
+TEST(Ruvia, independent_group_preserves_startup_failure_when_an_earlier_worker_fails_to_join) {
+    struct capability final {
+        unsigned& closed_;
+        void close_now() noexcept {
+            ++closed_;
+        }
+        ruvia::task<void> join() {
+            throw std::runtime_error("capability rollback failed");
+            co_return;
+        }
+    };
+
+    external_loops rt;
+    unsigned closed = 0;
+    ruvia::http_server_group group(rt.loops_);
+    group.install([&closed, second = group.worker(1).id()](ruvia::worker_capability_catalog& catalog) {
+        catalog.provide<capability>([&closed, second](const ruvia::worker_capability_context& context) {
+            if (context.worker_.id() == second) {
+                throw std::invalid_argument("second worker configuration rejected");
+            }
+            return std::make_unique<capability>(closed);
+        });
+    });
+    EXPECT_THROW(rt.call0(group.start(rt.w0())), std::invalid_argument);
+    EXPECT_EQ(closed, 1U);
+    rt.call0(group.shutdown(rt.w0()));
+    EXPECT_EQ(closed, 1U);
+}
+
 TEST(Ruvia, independent_hosts_scan_owned_roots_and_only_schedule_their_own_refresh) {
     const ruvia::test::scoped_temp_directory directory("ruvia-independent-root");
     const auto root = directory.path() / "public";
