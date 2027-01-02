@@ -249,6 +249,10 @@ public:
 
 private:
     static std::error_code transport_error(std::error_code code) noexcept {
+        // Pool shutdown is local, not an I/O failure from the peer.
+        if (code == http_client_errc::closing) {
+            return code;
+        }
         if (code == std::errc::timed_out) {
             return std::make_error_code(std::errc::timed_out);
         }

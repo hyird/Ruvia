@@ -24,6 +24,7 @@
 #include <asio.hpp>
 #include <gtest/gtest.h>
 
+#include "db/backend_peer_result.h"
 #include "db/cache_test_support.h"
 #include "db/handler_deadline.h"
 #include "db_pipeline_harness.h"
@@ -1238,8 +1239,11 @@ public:
         acceptor_.bind(ep);
         acceptor_.listen();
         port_ = acceptor_.local_endpoint().port();
+        asio::co_spawn(io_, accept_connections(), [this](std::exception_ptr failure) {
+            test::check_backend_peer("PostgreSQL DDL accept", failure, !acceptor_.is_open());
+        });
         worker_ = std::thread([this] {
-            run();
+            io_.run();
         });
     }
     ~pg_pre_sync_ddl_peer() noexcept {
@@ -1252,10 +1256,12 @@ public:
         return {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_, .username_ = "test", .password_ = "test", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "test", .pool_size_per_worker_ = connection_count(), .statement_policy_ = db_statement_policy::cached};
     }
     void stop() noexcept {
-        if (!stopping_.exchange(true, std::memory_order_acq_rel)) {
-            std::error_code ec;
-            acceptor_.close(ec);
+        if (!std::exchange(stopping_, true)) {
             stall_.release();
+            asio::post(io_, [this] {
+                std::error_code ec;
+                acceptor_.close(ec);
+            });
         }
     }
     std::atomic<bool> saw_ddl_parse_{false}, saw_commit_parse_{false}, saw_sync_on_ddl_{false}, third_described_{false};
@@ -1284,38 +1290,35 @@ private:
         put32(o, static_cast<std::uint32_t>(p.size() + 4U));
         o.append(p);
     }
-    static std::optional<pg_msg> read_msg(asio::ip::tcp::socket& s) {
-        std::error_code ec;
+    static pg_msg read_msg(asio::ip::tcp::socket& s) {
         std::array<unsigned char, 5> h{};
-        if (asio::read(s, asio::buffer(h), ec); ec || be32(h.data() + 1) < 4) {
-            return std::nullopt;
+        asio::read(s, asio::buffer(h));
+        const auto length = be32(h.data() + 1);
+        if (length < 4) {
+            throw std::runtime_error("invalid PostgreSQL DDL message length");
         }
-        pg_msg m{static_cast<char>(h[0]), std::string(be32(h.data() + 1) - 4U, '\0')};
-        if (!m.body_.empty() && (asio::read(s, asio::buffer(m.body_), ec), ec)) {
-            return std::nullopt;
-        }
+        pg_msg m{static_cast<char>(h[0]), {}};
+        m.body_.resize(length - 4U);
+        asio::read(s, asio::buffer(m.body_));
         return m;
     }
     static std::string_view parse_sql(const pg_msg& m) noexcept {
         const auto a = m.body_.find('\0'), b = a == std::string::npos ? a : m.body_.find('\0', a + 1U);
         return b == std::string::npos ? std::string_view{} : std::string_view(m.body_).substr(a + 1U, b - a - 1U);
     }
-    static bool do_startup(asio::ip::tcp::socket& s) {
-        std::error_code ec;
+    static void do_startup(asio::ip::tcp::socket& s) {
         for (;;) {
             std::array<unsigned char, 4> lb{};
-            if (asio::read(s, asio::buffer(lb), ec); ec || be32(lb.data()) < 8 || be32(lb.data()) > 65536) {
-                return false;
+            asio::read(s, asio::buffer(lb));
+            const auto length = be32(lb.data());
+            if (length < 8 || length > 65536) {
+                throw std::runtime_error("invalid PostgreSQL DDL startup length");
             }
-            std::vector<unsigned char> body(be32(lb.data()) - 4U);
-            if (asio::read(s, asio::buffer(body), ec); ec) {
-                return false;
-            }
+            std::vector<unsigned char> body(length - 4U);
+            asio::read(s, asio::buffer(body));
             if (const auto code = be32(body.data()); code == 80877103U || code == 80877104U) {
                 const char no = 'N';
-                if (asio::write(s, asio::buffer(&no, 1), ec); ec) {
-                    return false;
-                }
+                asio::write(s, asio::buffer(&no, 1));
                 continue;
             }
             break;
@@ -1330,24 +1333,24 @@ private:
         put32(key, 2);
         put_msg(out, 'K', key);
         put_msg(out, 'Z', "I");
-        asio::write(s, asio::buffer(out), ec);
-        return !ec;
+        asio::write(s, asio::buffer(out));
     }
     static bool serve_sync(asio::ip::tcp::socket& s, std::span<const std::string_view> cols, std::span<const std::string_view> row, std::string_view tag, char st, std::atomic<bool>* saw_desc = nullptr, std::optional<pg_msg> init = std::nullopt) {
         std::string out;
         for (;;) {
-            const auto m = init ? std::exchange(init, std::nullopt) : read_msg(s);
-            if (!m || m->type_ == 'X') {
+            const auto m = init ? std::move(*init) : read_msg(s);
+            init.reset();
+            if (m.type_ == 'X') {
                 return false;
             }
-            if (m->type_ == 'C') {
+            if (m.type_ == 'C') {
                 put_msg(out, '3', {});
-            } else if (m->type_ == 'P') {
+            } else if (m.type_ == 'P') {
                 put_msg(out, '1', {});
-            } else if (m->type_ == 'B') {
+            } else if (m.type_ == 'B') {
                 put_msg(out, '2', {});
-            } else if (m->type_ == 'D') {
-                if (!m->body_.empty() && m->body_[0] == 'S') {
+            } else if (m.type_ == 'D') {
+                if (!m.body_.empty() && m.body_[0] == 'S') {
                     if (saw_desc != nullptr) {
                         saw_desc->store(true, std::memory_order_release);
                     }
@@ -1372,7 +1375,7 @@ private:
                     }
                     put_msg(out, 'T', p);
                 }
-            } else if (m->type_ == 'E') {
+            } else if (m.type_ == 'E') {
                 if (!row.empty()) {
                     std::string p;
                     put16(p, static_cast<std::uint16_t>(row.size()));
@@ -1383,26 +1386,23 @@ private:
                     put_msg(out, 'D', p);
                 }
                 put_msg(out, 'C', std::string(tag) + '\0');
-            } else if (m->type_ == 'S') {
+            } else if (m.type_ == 'S') {
                 put_msg(out, 'Z', std::string_view(&st, 1));
-                std::error_code ec;
-                asio::write(s, asio::buffer(out), ec);
-                return !ec;
+                asio::write(s, asio::buffer(out));
+                return true;
             }
         }
     }
     void serve_connection(asio::ip::tcp::socket s) {
-        if (!do_startup(s)) {
-            return;
-        }
+        do_startup(s);
         auto first = read_msg(s);
-        if (!first || first->type_ == 'X') {
+        if (first.type_ == 'X') {
             return;
         }
-        if (first->type_ == 'P' && parse_sql(*first).starts_with("SELECT * FROM items")) {
+        if (first.type_ == 'P' && parse_sql(first).starts_with("SELECT * FROM items")) {
             const std::array<std::string_view, 1> c1{"v"}, r1{"v1"}, r2{"v2"};
             const std::array<std::string_view, 2> c2{"v", "extra"}, r3{"v3", "added"};
-            if (!serve_sync(s, c1, r1, "SELECT 1", 'I', nullptr, std::move(*first)) || !serve_sync(s, c1, r2, "SELECT 1", 'I')) {
+            if (!serve_sync(s, c1, r1, "SELECT 1", 'I', nullptr, std::move(first)) || !serve_sync(s, c1, r2, "SELECT 1", 'I')) {
                 return;
             }
             if (mode_ == scenario::stream) {
@@ -1413,64 +1413,56 @@ private:
                 return;
             }
             if (serve_sync(s, c2, r3, "SELECT 1", 'I', &third_described_)) {
-                while (const auto m = read_msg(s)) {
-                    if (m->type_ == 'X') {
-                        break;
-                    }
+                while (read_msg(s).type_ != 'X') {
                 }
             }
             return;
         }
-        std::optional<pg_msg> pend(std::move(*first));
         const bool in_tx = mode_ == scenario::transaction_batch;
-        if (in_tx && !serve_sync(s, {}, {}, "BEGIN", 'T', nullptr, std::exchange(pend, std::nullopt))) {
+        if (in_tx && !serve_sync(s, {}, {}, "BEGIN", 'T', nullptr, std::move(first))) {
             return;
         }
+        bool use_first = !in_tx;
         for (std::size_t execs = 0; execs < (in_tx ? 1U : 2U);) {
-            const auto m = pend ? std::exchange(pend, std::nullopt) : read_msg(s);
-            if (!m || m->type_ == 'X') {
+            const auto m = std::exchange(use_first, false) ? std::move(first) : read_msg(s);
+            if (m.type_ == 'X') {
                 return;
             }
-            if (m->type_ == 'P') {
-                const auto sql = parse_sql(*m);
+            if (m.type_ == 'P') {
+                const auto sql = parse_sql(m);
                 if (sql.starts_with("ALTER TABLE")) {
                     saw_ddl_parse_.store(true, std::memory_order_release);
                 } else if (sql == "COMMIT") {
                     saw_commit_parse_.store(true, std::memory_order_release);
                 }
-            } else if (m->type_ == 'E') {
+            } else if (m.type_ == 'E') {
                 ++execs;
-            } else if (m->type_ == 'S') {
+            } else if (m.type_ == 'S') {
                 saw_sync_on_ddl_.store(true, std::memory_order_release);
                 return;
             }
         }
         stall_.acquire();
     }
-    void run() {
-        std::vector<std::thread> ts;
+    asio::awaitable<void> accept_connections() {
         for (std::size_t i = 0; i < connection_count(); ++i) {
-            asio::ip::tcp::socket s(io_);
-            std::error_code ec;
-            if (acceptor_.accept(s, ec); ec || stopping_.load(std::memory_order_acquire)) {
-                break;
-            }
-            ts.emplace_back([this, sock = std::move(s)]() mutable {
-                serve_connection(std::move(sock));
+            auto socket = co_await acceptor_.async_accept(asio::use_awaitable);
+            sessions_.emplace_back([this, sock = std::move(socket)]() mutable {
+                try {
+                    serve_connection(std::move(sock));
+                } catch (...) {
+                    test::check_backend_peer("PostgreSQL DDL session", std::current_exception(), false);
+                }
             });
-        }
-        for (auto& t : ts) {
-            if (t.joinable()) {
-                t.join();
-            }
         }
     }
     scenario mode_;
     asio::io_context io_;
     asio::ip::tcp::acceptor acceptor_;
     std::uint16_t port_{0};
-    std::atomic<bool> stopping_{false};
+    bool stopping_{false};
     std::binary_semaphore stall_{0};
+    std::vector<std::jthread> sessions_;
     std::thread worker_;
 };
 }  // namespace

@@ -58,10 +58,11 @@ namespace {
 struct peer_base {
     asio::io_context io_;
     asio::ip::tcp::acceptor acceptor_{io_, {asio::ip::address_v4::loopback(), 0}};
+    const std::uint16_t port_{acceptor_.local_endpoint().port()};
     std::thread thread_;
 
     [[nodiscard]] std::uint16_t port() const {
-        return acceptor_.local_endpoint().port();
+        return port_;
     }
     void spawn(asio::awaitable<void> task) {
         asio::co_spawn(io_, std::move(task), [this](std::exception_ptr failure) {
@@ -936,6 +937,29 @@ TEST(Ruvia, redis_watch_foreign_stop_prevents_followup_writes_before_worker_disp
         });
         EXPECT_EQ(commands, (std::vector<std::vector<std::string>>{{"WATCH", "k"}}));
     }
+}
+
+TEST(Ruvia, redis_watch_foreign_stop_after_discard_retires_lease_before_handoff) {
+    using namespace ruvia;
+    two_pool_redis_peer peer({"+OK\r\n", "+OK\r\n", "+PONG\r\n"}, {"+PONG\r\n"});
+    decltype(auto) io = test::new_test_io_context();
+    worker_attachment worker(io);
+    redis_client client(worker.worker(), test::redis_peer_config(peer.port()));
+    test::drive_backend_client(worker, client, [](redis_client& connected) -> task<void> {
+        stop_source stop;
+        const auto redis = connected.executor().with_options({.stop_token_ = stop.token()});
+        auto transaction = redis.in_watched_transaction("k", [&stop](redis_watch_session& tx) -> task<void> {
+            co_await tx.discard();
+            std::thread sender([&stop] {
+                stop.request_stop();
+            });
+            sender.join();
+        });
+        co_await expect_redis_error(std::move(transaction), backend_error_code::cancelled);
+        co_await connected.executor().ping();
+    });
+    peer.stop();
+    EXPECT_EQ(peer.scripts_[1].commands_, (std::vector<std::vector<std::string>>{{"PING"}}));
 }
 
 TEST(Ruvia, redis_watch_retry_observes_client_shutdown_with_an_override_token) {

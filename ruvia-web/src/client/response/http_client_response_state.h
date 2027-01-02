@@ -82,6 +82,7 @@ class http_client_content_decoder;
 class http_client_pool;
 class http_client_request_storage;
 class http_client_response_state;
+[[nodiscard]] http_client_response_state& require_response_worker(http_client_response_state* state);
 struct http2_client_stream;
 struct http3_client_stream;
 struct http_client_websocket_handshake;

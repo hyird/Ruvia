@@ -695,12 +695,13 @@ detail::http_client_response_state& require_response_state(detail::http_client_r
     return *state_value;
 }
 
-detail::http_client_response_state& require_response_body_state(detail::http_client_response_state* state_value) {
+}  // namespace
+
+detail::http_client_response_state& detail::require_response_worker(http_client_response_state* state_value) {
     auto& state = require_response_state(state_value);
     state.require_owner_worker("HTTP response requires its owner worker");
     return state;
 }
-}  // namespace
 
 http_client_response::http_client_response(detail::http_client_pool& pool) :
     state_(pool.response_memory().create_state(pool)),
@@ -780,8 +781,7 @@ const http_client_connection_info& http_client_response::connection_info() const
     return require_response_state(state_).head_.connection_info_;
 }
 tl::expected<void, http_client_failure> http_client_response::reprioritize(http_priority priority) & {
-    auto& state_value = require_response_state(state_);
-    state_value.require_owner_worker("HTTP response requires its owner worker");
+    auto& state_value = detail::require_response_worker(state_);
     if (state_value.flags_.complete_) {
         // The peer already finished the stream; there is nothing left to schedule.
         return {};
@@ -804,8 +804,7 @@ const http_header_block& http_client_response::headers() const& {
     return require_response_state(state_).head_.headers_;
 }
 http_header_block http_client_response::take_headers() && {
-    auto& state_value = require_response_state(state_);
-    state_value.require_owner_worker("HTTP response requires its owner worker");
+    auto& state_value = detail::require_response_worker(state_);
     // The body can still be forwarded after the field storage leaves the response.
     if (!state_value.head_.headers_.empty()) {
         state_value.flags_.taken_headers_no_transform_ = has_http_cache_no_transform(state_value.head_.headers_);
@@ -816,8 +815,7 @@ const http_header_block& http_client_response::trailers() const& {
     return require_response_state(state_).head_.trailers_;
 }
 http_header_block http_client_response::take_trailers() && {
-    auto& state_value = require_response_state(state_);
-    state_value.require_owner_worker("HTTP response requires its owner worker");
+    auto& state_value = detail::require_response_worker(state_);
     return state_value.head_.take_trailers(state_value.memory_domain());
 }
 
@@ -1150,7 +1148,7 @@ void detail::http_client_response_state::promote_pending_body(std::optional<std:
 }
 
 tl::expected<bool, http_client_failure> http_client_response_body::verify_complete() const {
-    auto& state_value = require_response_body_state(state_);
+    auto& state_value = detail::require_response_worker(state_);
     if (!state_value.receive_complete() || state_value.body_.offset_ != state_value.buffered_body().size() || state_value.body_.pending_offset_ != state_value.body_.pending_.size() || state_value.has_pending_decoder_work()) {
         return false;
     }
@@ -1167,12 +1165,12 @@ tl::expected<bool, http_client_failure> http_client_response_body::verify_comple
 }
 
 task<tl::expected<std::optional<std::span<const std::byte>>, http_client_failure>> http_client_response_body::read(operation_options operation) & {
-    auto& state_value = require_response_body_state(state_);
+    auto& state_value = detail::require_response_worker(state_);
     return state_value.body_operation_scope_.attach(state_value.consume_body<std::span<const std::byte>>(std::move(operation)));
 }
 
 task<tl::expected<std::optional<std::string_view>, http_client_failure>> http_client_response_body::read_text(operation_options operation) & {
-    auto& state_value = require_response_body_state(state_);
+    auto& state_value = detail::require_response_worker(state_);
     return state_value.body_operation_scope_.attach(state_value.consume_body<std::string_view>(std::move(operation)));
 }
 
@@ -1218,7 +1216,7 @@ template task<tl::expected<std::optional<std::span<const std::byte>>, http_clien
 template task<tl::expected<std::optional<std::string_view>, http_client_failure>> detail::http_client_response_state::consume_body<std::string_view>(operation_options, std::nullptr_t);
 
 task<tl::expected<http_client_response_bytes, http_client_failure>> http_client_response::bytes(std::size_t max_bytes, operation_options operation) & {
-    auto& state_value = require_response_body_state(state_);
+    auto& state_value = detail::require_response_worker(state_);
     return state_value.body_operation_scope_.attach(state_value.collect_body<http_client_response_bytes>(max_bytes, std::move(operation)));
 }
 
@@ -1227,7 +1225,7 @@ http_client_failure http_client_response::make_invalid_json_failure(const detail
 }
 
 ::ruvia::capability_scope& http_client_response::body_scope() & {
-    return require_response_body_state(state_).body_operation_scope_;
+    return detail::require_response_worker(state_).body_operation_scope_;
 }
 
 tl::expected<bool, http_client_failure> http_client_response::try_parse_ready_response_body(detail::http_client_response_state& state_value, std::size_t max_bytes, const operation_options& operation, detail::http_client_json_parser parse) {

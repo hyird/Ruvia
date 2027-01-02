@@ -329,13 +329,14 @@ task<bool> redis_pool::execute_watched_transaction(
                 }
                 tx.invalidate();
                 co_await session.scope().close_and_join();
-                // EXEC and UNWATCH mark the connection tainted while in flight.
-                // Only their final state can decide whether to reuse the slot.
-                connection_tainted = session.connection_tainted_;
+                // An explicit EXEC or UNWATCH can finish before the callback.
+                // A foreign stop may still be queued when the lease retires.
+                connection_tainted = session.connection_tainted_ || options.stop_token_.stop_requested() || deadline_value.expired();
                 if (callback_failure) {
                     std::rethrow_exception(callback_failure);
                 }
                 if (connection_tainted) {
+                    check_operation(deadline_value, options.stop_token_);
                     throw redis_error(backend_error_code::io_error, "watched transaction connection was tainted by an earlier failure");
                 }
                 outcome = session.outcome_;

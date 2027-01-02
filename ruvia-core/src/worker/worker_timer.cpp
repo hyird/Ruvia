@@ -71,7 +71,12 @@ worker_timer_registration::~worker_timer_registration() {
     if (scheduling_) {
         scheduling_->registration_ = nullptr;
     }
-    unregister(false);
+    if (generation_ != 0) {
+        // Retiring the callback can reenter schedule() after unregister
+        // clears the generation. A dying registration cannot own a new timer.
+        scheduling_guard retiring(*this);
+        unregister(false);
+    }
 }
 
 void worker_timer_registration::cancel() noexcept {

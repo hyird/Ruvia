@@ -1,5 +1,6 @@
 #include "db/redis_session_peer.h"
 
+#include <cstdint>
 #include <exception>
 #include <memory>
 #include <optional>
@@ -154,6 +155,7 @@ struct redis_session_store_peer::impl final {
 
     asio::io_context io_;
     asio::ip::tcp::acceptor acceptor_{io_, {asio::ip::address_v4::loopback(), 0}};
+    const std::uint16_t port_{acceptor_.local_endpoint().port()};
     asio::executor_work_guard<asio::io_context::executor_type> work_{asio::make_work_guard(io_)};
     std::map<std::string, std::string> store_;
     std::optional<std::string> cached_sha1_;
@@ -167,7 +169,7 @@ redis_session_store_peer::redis_session_store_peer(std::map<std::string, std::st
     impl_(std::make_unique<impl>(std::move(store))) {}
 redis_session_store_peer::~redis_session_store_peer() = default;
 std::uint16_t redis_session_store_peer::port() const {
-    return impl_->acceptor_.local_endpoint().port();
+    return impl_->port_;
 }
 
 }  // namespace ruvia::test

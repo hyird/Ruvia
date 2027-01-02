@@ -128,12 +128,12 @@ private:
             }
             auto echo = ws.send_borrowed(std::move(*first));
             try {
-                (void)co_await ws.read();
+                check_client(co_await ws.read());
             } catch (const std::logic_error&) {
                 o.send_read_rej_ = true;
             }
             try {
-                (void)co_await ws.close();
+                check_client(co_await ws.close());
             } catch (const std::logic_error&) {
                 o.send_close_rej_ = true;
             }
@@ -167,18 +167,27 @@ private:
             check_client(co_await w.close());
         }(ws));
         unsigned rej = 0;
-        const auto check = [&](auto op) -> ruvia::task<void> {
+        const auto check = [&rej](auto op) -> ruvia::task<void> {
             try {
-                (void)(co_await std::move(op));
+                check_client(co_await std::move(op));
             } catch (const std::logic_error&) {
                 ++rej;
             }
         };
-        co_await check(ws.read());
-        co_await check(ws.text("no"));
-        co_await check(ws.close());
+        std::exception_ptr failure;
+        try {
+            co_await check(ws.read());
+            co_await check(ws.text("no"));
+            co_await check(ws.close());
+        } catch (...) {
+            failure = std::current_exception();
+            ws.abort();
+        }
         o.close_rej_.set_value(rej);
         co_await closing.join();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
         o.close_done_ = true;
     }
     ruvia::task<void> read_until_eof(ruvia::upgraded_context& c, ruvia::websocket& ws) {
@@ -193,24 +202,33 @@ private:
             payload.assign("changed");
             (void)ws.text("discarded");
             ruvia::task_group operations(c.worker());
-            operations.spawn([](ruvia::task<tl::expected<std::optional<ruvia::websocket_message>, std::error_code>> r, ws_obs& ob) -> ruvia::task<void> {
-                const auto f = unwrap_client(co_await std::move(r));
-                ob.first_msg_ = f && f->text() == "hi";
-            }(std::move(r1), o));
+            std::exception_ptr failure;
             try {
-                (void)co_await ws.read();
-            } catch (const std::logic_error&) {
-                o.read_ov_ = true;
-            }
-            operations.spawn([](ruvia::task<tl::expected<void, std::error_code>> w) -> ruvia::task<void> {
-                check_client(co_await std::move(w));
-            }(std::move(w1)));
-            try {
-                (void)co_await ws.ping("ov");
-            } catch (const std::logic_error&) {
-                o.write_ov_ = true;
+                operations.spawn([](ruvia::task<tl::expected<std::optional<ruvia::websocket_message>, std::error_code>> r, ws_obs& ob) -> ruvia::task<void> {
+                    const auto f = unwrap_client(co_await std::move(r));
+                    ob.first_msg_ = f && f->text() == "hi";
+                }(std::move(r1), o));
+                try {
+                    check_client(co_await ws.read());
+                } catch (const std::logic_error&) {
+                    o.read_ov_ = true;
+                }
+                operations.spawn([](ruvia::task<tl::expected<void, std::error_code>> w) -> ruvia::task<void> {
+                    check_client(co_await std::move(w));
+                }(std::move(w1)));
+                try {
+                    check_client(co_await ws.ping("ov"));
+                } catch (const std::logic_error&) {
+                    o.write_ov_ = true;
+                }
+            } catch (...) {
+                failure = std::current_exception();
+                ws.abort();
             }
             co_await operations.join();
+            if (failure) {
+                std::rethrow_exception(failure);
+            }
             check_client(co_await std::move(w2));
             o.eof_ = !unwrap_client(co_await std::move(r2));
         } catch (...) {

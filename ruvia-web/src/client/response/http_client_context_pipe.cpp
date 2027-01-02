@@ -67,14 +67,6 @@ std::string_view detail::http_gateway_via(http_protocol_version received) noexce
 
 namespace {
 
-detail::http_client_response_state& require_response_body_state(detail::http_client_response_state* state_value) {
-    if (state_value == nullptr) {
-        throw std::logic_error("response owner has moved");
-    }
-    state_value->require_owner_worker("HTTP response requires its owner worker");
-    return *state_value;
-}
-
 enum class forwarded_body_change : std::uint8_t {
     unchanged,
     decoded,
@@ -374,7 +366,7 @@ task<tl::expected<void, http_client_failure>> http_client_response_state::consum
 }  // namespace detail
 
 task<tl::expected<void, http_client_failure>> http_client_response_body::pipe_to(response_stream_writer& output, operation_options operation) & {
-    auto& state_value = require_response_body_state(state_);
+    auto& state_value = detail::require_response_worker(state_);
     auto& channel = detail::streaming_access::channel(output);
     auto& destination = detail::streaming_access::capability_scope(channel);
     if (!state_value.body_operation_scope_.active() || !destination.active()) {
@@ -401,19 +393,16 @@ task<tl::expected<void, http_client_failure>> http_client_response::pipe_to(requ
 }
 
 task<tl::expected<void, http_client_failure>> http_client_response::pipe_to_destination(pipe_destination destination, operation_options operation) {
-    if (state_ == nullptr) {
-        throw std::logic_error("response owner has moved");
-    }
-    state_->require_owner_worker("HTTP response requires its owner worker");
-    if (!state_->body_operation_scope_.active() || !destination.scope_.active()) {
+    auto& state = detail::require_response_worker(state_);
+    if (!state.body_operation_scope_.active() || !destination.scope_.active()) {
         throw std::logic_error("HTTP response pipe_to scope is closed");
     }
     auto& output = destination.stream_;
     detail::http_client_response_output target{
         detail::context_access::stage_stream_head(output, {}), detail::http_client_forwarded_response{detail::context_access::middleware(output), output.request().known_method(), output.request().protocol_version()}
     };
-    auto source = state_->body_operation_scope_.attach(state_->consume_body<void>(std::move(operation), target));
-    return destination.scope_.attach(pipe_response_in_destination(http_client_response(state_), std::move(source)));
+    auto source = state.body_operation_scope_.attach(state.consume_body<void>(std::move(operation), target));
+    return destination.scope_.attach(pipe_response_in_destination(http_client_response(&state), std::move(source)));
 }
 
 }  // namespace ruvia

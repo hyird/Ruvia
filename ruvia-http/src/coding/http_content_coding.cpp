@@ -39,16 +39,12 @@ std::optional<http_content_coding> parse_http_content_coding_token(std::string_v
             }
             break;
         case 4:
-            if (http_ascii_equals_ignore_case(token, "gzip")) {
+        case 6:
+            if (is_http_gzip_coding_token(token)) {
                 return http_content_coding::gzip;
             }
             if (http_ascii_equals_ignore_case(token, "zstd")) {
                 return http_content_coding::zstd;
-            }
-            break;
-        case 6:
-            if (http_ascii_equals_ignore_case(token, "x-gzip")) {
-                return http_content_coding::gzip;
             }
             break;
         case 7:

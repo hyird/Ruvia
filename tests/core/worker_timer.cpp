@@ -713,6 +713,27 @@ TEST(Ruvia, timer_reentrant_callback_moves_and_cancellation) {
     }
 }
 
+TEST(Ruvia, timer_destruction_rejects_rearm_from_retiring_callback) {
+    ruvia::test::post_on_io_loop([](const ruvia::worker_ref& worker) {
+        bool retired = false;
+        {
+            ruvia::worker_timer_registration timer;
+            const auto rearm = [&worker, &retired](ruvia::worker_timer_registration* owner) noexcept {
+                retired = true;
+                const auto orphan = [](status_type) noexcept {
+                    ADD_FAILURE() << "timer outlived its registration";
+                };
+                EXPECT_THROW((void)owner->schedule(worker, clock_type::now(), orphan), std::logic_error);
+            };
+            std::unique_ptr<ruvia::worker_timer_registration, decltype(rearm)> hook(&timer, rearm);
+            ASSERT_TRUE(timer.schedule(worker, clock_type::now(), [hook = std::move(hook)](status_type) noexcept {
+                ADD_FAILURE() << "quiet teardown notified";
+            }));
+        }
+        EXPECT_TRUE(retired);
+    });
+}
+
 TEST(Ruvia, timer_heap_ordering_and_non_root_cancellation) {
     // 1. Distinct past & future deadlines expire in order "ABCD".
     {

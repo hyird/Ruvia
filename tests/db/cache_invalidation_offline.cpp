@@ -61,7 +61,6 @@
 namespace query_cache_test {
 namespace {
 
-#if defined(RUVIA_ENABLE_POSTGRESQL) || defined(RUVIA_ENABLE_REDIS)
 template <typename result_type>
 ruvia::task<void> expect_failure(ruvia::task<result_type> operation, ruvia::backend_error_code expected) {
     try {
@@ -71,7 +70,6 @@ ruvia::task<void> expect_failure(ruvia::task<result_type> operation, ruvia::back
         EXPECT_EQ(error.code(), expected);
     }
 }
-#endif
 
 #if defined(RUVIA_ENABLE_POSTGRESQL) && defined(RUVIA_ENABLE_REDIS)
 class redis_store_peer final {
@@ -79,14 +77,14 @@ public:
     explicit redis_store_peer(std::optional<std::string> script_reply = std::nullopt) :
         acceptor_(io_, {asio::ip::address_v4::loopback(), 0}),
         work_(asio::make_work_guard(io_)),
-        script_reply_(std::move(script_reply)),
-        thread_([this] {
-            io_.run();
-        }) {
+        script_reply_(std::move(script_reply)) {
         asio::co_spawn(io_, accept_all(), [this](std::exception_ptr f) {
             if (f && !failure_) {
                 failure_ = f;
             }
+        });
+        thread_ = std::thread([this] {
+            io_.run();
         });
     }
     ~redis_store_peer() {
@@ -103,7 +101,7 @@ public:
         ruvia::test::check_backend_peer("Redis cache store", failure_, false);
     }
     [[nodiscard]] std::uint16_t port() const {
-        return acceptor_.local_endpoint().port();
+        return port_;
     }
     void poison_reads(std::string v) {
         sync([this, v = std::move(v)]() mutable {
@@ -287,6 +285,7 @@ private:
     }
     asio::io_context io_;
     asio::ip::tcp::acceptor acceptor_;
+    const std::uint16_t port_{acceptor_.local_endpoint().port()};
     asio::executor_work_guard<asio::io_context::executor_type> work_;
     std::vector<std::shared_ptr<sock>> sockets_;
     std::map<std::string, std::string, std::less<>> store_;
@@ -316,6 +315,20 @@ void run_with_redis_cache(redis_store_peer& rpeer, const ruvia::db_config& dcfg,
 #endif
 
 }  // namespace
+
+TEST(Ruvia, db_query_result_cache_batch_observes_cancellation_during_last_removal) {
+    using namespace ruvia;
+    test::run_on_loop([](const worker_ref&) -> task<void> {
+        memory_query_cache_store store;
+        stop_source stop;
+        store.before_next_remove_ = [&stop]() -> task<void> {
+            stop.request_stop();
+            co_return;
+        };
+        std::vector<std::string> keys{"only"};
+        co_await expect_failure(store.remove_many(std::move(keys), {.stop_token_ = stop.token()}), backend_error_code::cancelled);
+    });
+}
 
 TEST(Ruvia, db_query_result_cache_memory_shared_lifetime_limits_and_expiration) {
     using namespace ruvia;

@@ -690,13 +690,10 @@ namespace ruvia {
 
 task<void> db_query_cache_store::remove_many(std::vector<std::string> keys, operation_options options) {
     const operation_deadline deadline(options.timeout_);
-    if (keys.empty()) {
-        detail::check_cache_operation(options, deadline);
-        co_return;
-    }
     for (auto& key : keys) {
         co_await remove(std::move(key), detail::remaining_cache_options(options, deadline));
     }
+    detail::check_cache_operation(options, deadline);
 }
 
 db_query_result_cache::db_query_result_cache(detail::db_query_cache_state& state_value, ::ruvia::capability_scope& scope, request_io_metrics* io_metrics, operation_options options, stop_token request_stop) noexcept :

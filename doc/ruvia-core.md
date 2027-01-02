@@ -471,7 +471,7 @@ int first_value() {
 
 | 操作 | Worker 认领回调前的效果 |
 | --- | --- |
-| 注册 `cancel()` 或析构 | 静默撤回，包括跨线程句柄请求的通知。当前 Worker 立即释放，其他线程由 Worker 异步释放。 |
+| 注册 `cancel()` 或析构 | 静默撤回，包括跨线程句柄请求的通知。当前 Worker 立即释放，其他线程由 Worker 异步释放。析构期间释放回调时，不得对正在析构的注册重入 `schedule()`，否则抛 `std::logic_error`。 |
 | `cancel_and_notify()` | 解绑并交付 `cancelled`，本线程也不重入。随后销毁、取消或复用注册均不撤回通知。 |
 | `cancellation().cancel()` | 弱句柄仅取消对应代际。即使同轮正在处理其他定时器，也优先于到期；重复请求只交付一次。未激活时取句柄抛 `std::logic_error`。 |
 

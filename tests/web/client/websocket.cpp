@@ -478,6 +478,14 @@ TEST(Ruvia, websocket_client_handshake_large_head_subprotocols_user_agent_and_re
     });
 }
 
+ruvia::task<void> expect_stopped_read(ruvia::websocket& ws) {
+    auto result = co_await ws.read();
+    if (!result && (result.error() == std::errc::operation_canceled || result.error() == ruvia::make_error_code(ruvia::http_client_errc::closing))) {
+        co_return;
+    }
+    EXPECT_FALSE(unwrap_client(std::move(result)));
+}
+
 TEST(Ruvia, websocket_client_event_loop_stop_joins_connect_heartbeat_and_blocked_write) {
     // 1. Pending connect cancelled on stop.
     bool connect_failed = false;
@@ -496,7 +504,6 @@ TEST(Ruvia, websocket_client_event_loop_stop_joins_connect_heartbeat_and_blocked
     // 2. Connected heartbeat + pending read joined on stop.
     bool observed_close = false;
     bool connected = false;
-    bool read_cancelled = false;
     EXPECT_TRUE(run_stop_on_signal(
         [&observed_close](asio::ip::tcp::acceptor& p, std::promise<void>& sig) -> asio::awaitable<void> {
         return [](asio::ip::tcp::acceptor& acc, std::promise<void>& ready, bool& closed) -> asio::awaitable<void> {
@@ -510,13 +517,12 @@ TEST(Ruvia, websocket_client_event_loop_stop_joins_connect_heartbeat_and_blocked
             closed = static_cast<bool>(co_await drain_until_error(socket));
         }(p, sig, observed_close);
     },
-        [&connected, &read_cancelled](ruvia::http_client& client) -> ruvia::task<void> {
+        [&connected](ruvia::http_client& client) -> ruvia::task<void> {
         auto ws = unwrap_client(co_await client.executor().websocket("/").lifecycle({.heartbeat_ = {.ping_interval_ = 20ms, .pong_timeout_ = 5s}}).connect());
         connected = ws.connected();
-        const auto res = co_await ws.read();
-        read_cancelled = !res || !res->has_value();
+        co_await expect_stopped_read(ws);
     }));
-    EXPECT_TRUE(connected && read_cancelled && observed_close);
+    EXPECT_TRUE(connected && observed_close);
 
     // 3. Heartbeat pings resume after a blocked 16 MiB write completes.
     constexpr std::size_t payload_size = std::size_t{16} * 1024 * 1024;
@@ -550,7 +556,7 @@ TEST(Ruvia, websocket_client_event_loop_stop_joins_connect_heartbeat_and_blocked
         const std::string payload(payload_size, 'x');
         check_client(co_await ws.binary(std::as_bytes(std::span(std::string_view(payload)))));
         wrote = true;
-        (void)co_await system_error_code(ws.read());
+        co_await expect_stopped_read(ws);
     },
         10s));
     EXPECT_TRUE(wrote && message_complete && message_bytes == std::uint64_t{payload_size});

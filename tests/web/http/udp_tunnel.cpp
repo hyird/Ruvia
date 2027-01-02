@@ -117,7 +117,7 @@ private:
         auto orig = raw.udp({.max_capsule_bytes_ = 13});
         try {
             try {
-                (void)co_await orig.write(std::string(13, 'x'));
+                check_client(co_await orig.write(std::string(13, 'x')));
             } catch (const std::length_error&) {
                 o.bound_rej_ = true;
             }

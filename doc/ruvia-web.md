@@ -1840,6 +1840,7 @@ ruvia::task<void> chat_controller::echo(ruvia::upgraded_context&, ruvia::websock
 - **结束信号**：服务端会话（路由参数 `websocket&`、`accept_websocket()`）的 `read()` 返回含 `std::nullopt` 的成功 `tl::expected` 是正常结束：双方关闭握手完成、传输 EOF（未收到 Close 帧，`termination()` 为 `eof`）、拒收帧、`abort()`、心跳或关闭超时；原因由 `termination()` 区分，首个原因胜出。
 - **读取取消与 EOF**：服务端 WebSocket、原始连接和隧道在交付 EOF 前若已收到本次读取的停止或超时信号，先报告读取中断。下一次读取仍能观察到 EOF。
 - **客户端 EOF**：`http_client_websocket_request::connect()` 返回的会话在对端未发送 Close 帧即结束传输（`termination()` 为 `eof`）时，观察到该结束的 `read()` 与 `close()` 返回 `tl::unexpected(make_error_code(http_client_errc::websocket_eof_before_close))`（[客户端错误](#api-http-client-types-h)）。
+- **客户端关闭**：WebSocket 传输层收到连接池关闭错误时保留 `http_client_errc::closing`，不将本地关闭归为对端 I/O 故障。
 - **关闭期间的传输错误**：若挂起的 `read()` 在关闭握手期间因传输错误终止会话，并发的 `close()` 返回相同的错误码。例如 HTTP/2 客户端在收到对端 Close 前遇到 `RST_STREAM(CANCEL)`，两者均返回 `std::errc::io_error`。单次读取的本地取消或超时不传给 `close()`。
 - **优雅关闭**：`close()` 只占写通道，可与挂起的 `read()` 并发——对端应答后该读取返回 `std::nullopt`（`local_close`），关闭握手超时则返回 `std::nullopt`（`timeout`）且 `close()` 返回 `tl::unexpected(std::make_error_code(std::errc::timed_out))`；无挂起读取时 `close()` 自己读到对端 Close，期间启动的 `read()` 抛 `std::logic_error`。
 - **单会话接收限额**：`max_message_bytes_` 只能收紧 `server_config::max_websocket_message_bytes_`；帧声明、分片累计与解压后增长都受限，超限发送 Close `1009`、记为 `message_too_large`。
@@ -4444,6 +4445,7 @@ auto updated = co_await ruvia::redis(c).in_watched_transaction("wallet:42",
   - 每次尝试独占一条常规池连接，建立独立子 `capability_scope`，先发 `WATCH <keys...>`，再运行 `fn(tx)`。`tx.get(...)` / `tx.command<T>(...)` 在该连接上即时执行，同会话并发启动多条在途命令抛 `std::logic_error`。回调退出时先 `tx.invalidate()` 再 `co_await scope.close_and_join()`；之后启动逃逸的冷任务会抛 `std::logic_error`。
   - `co_await tx.exec()` / `exec_as<...>()` / `exec_each<T>()` 以 `MULTI ... EXEC` 提交并取得各条回复（冲突返回 `std::nullopt`）。`co_await tx.discard()` 清空队列并发送 `UNWATCH`，放弃提交且不重试，返回 `false`/`std::nullopt`。若回调正常返回且未调用 `exec*()` 或 `discard()`，则自动提交 `tx.queue()`；空队列只发 `UNWATCH`。成功时无返回值版返回 `true`，有返回值版返回 `std::optional<R>`。
   - 仅 `EXEC` 因监视键冲突返回 `nil` 时重试，最多 `max_retries_` 次，不含首次尝试。`retry_delay_` 默认 `5ms`，零表示立即重试。第 `n` 次重试（从 1 起）先释放池槽位，再从 `[0, min(retry_delay_ × 2^(n−1), max(200ms, retry_delay_))]` 随机选取等待时间。重试耗尽后，`task<void>` 回调返回 `false`，`task<R>` 回调返回 `std::nullopt`。
+  - 显式 `exec*()` 或 `discard()` 返回后，直到回调及已启动的会话操作全部结束，取消和截止时间仍然生效。此时取消或超时会淘汰连接，但不会回滚已执行的写入。
   - 回调或执行抛异常时，仅在 `WATCH` 已激活且连接仍干净空闲时尝试发 `UNWATCH` 回收连接。一旦 `UNWATCH` 失败、超时、取消、I/O 异常或连接已污染，**立即断连淘汰后再释放池槽位**并重抛原异常。
 
 **阻塞读与 Streams**
