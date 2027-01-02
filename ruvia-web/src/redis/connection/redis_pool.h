@@ -122,6 +122,7 @@ private:
         slot_pool::cancellation_guard cancellation_;
     };
 
+    void check_operation(const operation_deadline& deadline, const stop_token& stop) const;
     [[nodiscard]] exclusive_lease accept_grant(pool_lease grant, const operation_deadline& deadline, const stop_token& stop);
 
     struct shared_slot_group;
@@ -137,6 +138,7 @@ private:
 
         void join() noexcept;
         void cancel_active() noexcept;
+        bool interrupt_if_needed() noexcept;
         void arm_command_timer();
 
         redis_pool& pool_;
@@ -160,6 +162,7 @@ private:
         std::size_t index_;
         redis_value value_;
     };
+    task<void> unwatch(redis_connection& connection, const operation_deadline& deadline, const stop_token& stop);
     task<transaction_reply> execute_transaction(std::size_t slot, redis_batch_wire& commands, const operation_deadline& deadline, const stop_token& stop);
     task<void> execute_exclusive_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, std::optional<timeout_duration> reply_timeout, stop_token stop_token_value);
     task<void> execute_shared_wire(redis_request_wire wire, redis_reply_target target, operation_deadline& operation_timeout_value, stop_token stop_token_value, retained_io_token retained_io);

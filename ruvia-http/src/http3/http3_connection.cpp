@@ -797,6 +797,11 @@ http3_transport_result http3_connection::read_datagram(std::span<const std::byte
     if (!stream || !stream->read_open_on_transport() || !(impl_->role_ == http_connection_role::client ? stream->message_.head_submitted() : stream->message_.received_head())) {
         return {};
     }
+    // A datagram can overtake the control stream, but once SETTINGS
+    // arrives the sender must also have opted in (RFC 9297 §2.1.1).
+    if (impl_->peer_settings_ && !impl_->peer_settings_->h3_datagram_) {
+        return impl_->fail(http3_error_code::datagram_error);
+    }
     // The server can indicate Capsule Protocol in its response alone. A
     // Datagram can overtake those HEADERS, including while QPACK is blocked.
     // Its association already rules out replay (RFC 9297 §§2.1, 3.4).

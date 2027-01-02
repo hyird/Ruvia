@@ -108,6 +108,19 @@ void redis_pool::shared_member::cancel_active() noexcept {
     }
 }
 
+bool redis_pool::shared_member::interrupt_if_needed() noexcept {
+    if (stopped()) {
+        cancel_active();
+        return true;
+    }
+    if (operation_timeout_.expired()) {
+        pool_.abandon_shared_member(*this, client_abort_reason::timeout);
+        settle(shared_event::command_timed_out);
+        return true;
+    }
+    return false;
+}
+
 void redis_pool::shared_member::arm_command_timer() {
     timer_.cancel();
     operation_timeout_ = operation_timeout_.constrained_by(pool_.command_timeout_);
@@ -273,13 +286,17 @@ redis_pool::exclusive_lease::~exclusive_lease() {
     }
 }
 
-redis_pool::exclusive_lease redis_pool::accept_grant(pool_lease grant, const operation_deadline& deadline, const stop_token& stop) {
-    // A free slot bypasses the wait deadline. A queued grant can also outlive
-    // its caller's budget. Reject both before arming a connection-level abort.
+// A grant or a buffered reply can complete before the worker dispatches
+// cancellation or a timer. Neither path necessarily waits on the transport.
+void redis_pool::check_operation(const operation_deadline& deadline, const stop_token& stop) const {
     slots_.require_active(stop.stop_requested());
     if (deadline.expired()) {
         throw redis_error(backend_error_code::timeout, "redis operation timed out");
     }
+}
+
+redis_pool::exclusive_lease redis_pool::accept_grant(pool_lease grant, const operation_deadline& deadline, const stop_token& stop) {
+    check_operation(deadline, stop);
     return exclusive_lease(*this, std::move(grant), stop);
 }
 
@@ -321,7 +338,7 @@ task<void> redis_pool::execute_exclusive_wire(redis_request_wire wire, redis_rep
                 reply = co_await connection.read_reply(deadline_value);
             }
         }
-        slots_.throw_if_aborted(slot);
+        check_operation(deadline_value, stop_token_value);
     } catch (...) {
         connection.close();
         throw;
@@ -480,13 +497,7 @@ task<void> redis_pool::flush_shared_writes(std::size_t slot, shared_write_start 
                 // callbacks and timers can still be queued behind this writer.
                 while (group.sent_ != group.pending_) {
                     auto& member = *group.records_[(group.head_ + group.sent_) % pipeline_depth];
-                    if (member.stopped()) {
-                        member.cancel_active();
-                        continue;
-                    }
-                    if (member.operation_timeout_.expired()) {
-                        abandon_shared_member(member, client_abort_reason::timeout);
-                        member.settle(shared_event::command_timed_out);
+                    if (member.interrupt_if_needed()) {
                         continue;
                     }
                     if (auto* owned = std::get_if<std::string>(&member.wire_); owned && write_buffer.empty()) {
@@ -582,6 +593,11 @@ task<void> redis_pool::run_shared_slot(std::size_t slot) {
                 break;
             }
 
+            // Decoding can run caller code. A foreign stop or deadline may
+            // already be visible while its worker callback is still queued.
+            if (auto* head = group.records_[group.head_]; head && head->interrupt_if_needed() && group.closing_) {
+                break;
+            }
             auto* member = std::exchange(group.records_[group.head_], nullptr);
             group.head_ = (group.head_ + 1) % pipeline_depth;
             --group.pending_;
@@ -718,7 +734,7 @@ task<std::vector<redis_value>> redis_pool::execute_pipeline(redis_batch_wire com
                 } else {
                     result.emplace_back(co_await connection.read_reply(deadline_value));
                 }
-                slots_.throw_if_aborted(slot);
+                check_operation(deadline_value, options.stop_token_);
             }
             co_return result;
         }

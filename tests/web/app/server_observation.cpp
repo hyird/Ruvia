@@ -480,13 +480,17 @@ TEST(Ruvia, standalone_sliding_window_rate_limiter_keys_window_math_and_scopes) 
     EXPECT_TRUE(reclaim.decide("key", short_r, 1, epoch).allowed() && reclaim.decide("key", long_r, 1, epoch).allowed() && !reclaim.decide("other", long_r, 1, epoch + 2s).allowed() && reclaim.decide("other", long_r, 1, epoch + 8s).allowed() && reclaim.decide("other", short_r, 1, epoch + 8s).allowed() && reclaim.decide("key", short_r, 1, epoch + 10s).allowed());
 
     const auto tmin = (steady_clock::time_point::min)(), tmax = (steady_clock::time_point::max)();
-    const auto whole_ms = duration_cast<milliseconds>((steady_clock::duration::max)()), first_avail_d = whole_ms + 2ms;
+    const auto whole_ms = duration_cast<milliseconds>((steady_clock::duration::max)());
+    // Converting whole_ms + 2ms to clock ticks in one step would overflow.
+    const auto first_available = tmin + whole_ms + 2ms;
     const ruvia::rate_limit_rule wide{.max_requests_ = 1, .window_ = whole_ms + 1ms};
     ruvia::sliding_window_rate_limiter range_lim(1), wide_lim(1), scoped({.rule_ = {.max_requests_ = 1, .window_ = 10s}, .capacity_per_worker_ = 16});
     EXPECT_TRUE(range_lim.decide("key", {.max_requests_ = 1, .window_ = 1ms}, 1, tmin).allowed() && range_lim.decide("key", {.max_requests_ = 1, .window_ = 1ms}, 1, tmax).allowed());
     ASSERT_TRUE(wide_lim.decide("key", wide, 1, tmin).allowed());
-    const auto rej = wide_lim.decide("key", wide, 1, tmin + first_avail_d - steady_clock::duration{1});
-    EXPECT_TRUE(!rej.allowed() && rej.retry_after_ms() == 1U && wide_lim.decide("key", wide, 1, tmin + first_avail_d).allowed());
+    const auto rej = wide_lim.decide("key", wide, 1, first_available - steady_clock::duration{1});
+    EXPECT_FALSE(rej.allowed());
+    EXPECT_EQ(rej.retry_after_ms(), 1U);
+    EXPECT_TRUE(wide_lim.decide("key", wide, 1, first_available).allowed());
     EXPECT_TRUE(scoped.decide("client-a", t0).allowed() && !scoped.decide("client-a", t0).allowed());
     for (const std::size_t sc : {std::size_t{0}, std::size_t{2}}) {
         EXPECT_TRUE(scoped.decide("client-a", {.max_requests_ = 1, .window_ = 10s}, sc, t0).allowed() && !scoped.decide("client-a", {.max_requests_ = 1, .window_ = 10s}, sc, t0).allowed());

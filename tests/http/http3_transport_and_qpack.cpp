@@ -2224,6 +2224,17 @@ TEST(Ruvia, http3_datagrams_negotiation_ownership_and_errors) {
     EXPECT_EQ(disabled.read_datagram(ruvia::as_bytes(wire)).status_, ruvia::http3_transport_status::protocol_error);
 }
 
+TEST(Ruvia, http3_datagram_sender_must_also_enable_datagrams) {
+    http3_peers peers({.settings_ = {.enable_h3_datagram_ = true}, .enable_connect_protocol_ = true}, {.settings_ = {.enable_h3_datagram_ = false}});
+    ASSERT_TRUE(peers.exchange_settings());
+    ASSERT_TRUE(peers.deliver_request_head(0, {.method_ = "CONNECT", .protocol_ = "connect-udp", .authority_ = "proxy.test", .target_ = "/.well-known/masque/udp/echo.test/53/"}));
+    constexpr std::array<std::byte, 1> datagram{};
+    const auto result = peers.server_.read_datagram(datagram);
+    EXPECT_EQ(result.status_, ruvia::http3_transport_status::protocol_error);
+    EXPECT_EQ(result.error_code_, ruvia::http3_error_code::datagram_error);
+    EXPECT_FALSE(peers.server_.next_event());
+}
+
 TEST(Ruvia, http3_datagrams_distinguish_unopened_from_unavailable_request_streams) {
     auto server = ruvia::http3_connection::server({.settings_ = {.max_concurrent_streams_ = 2, .enable_h3_datagram_ = true}});
     EXPECT_EQ(server.read_datagram(ruvia::as_bytes("\x01")).status_, ruvia::http3_transport_status::accepted);

@@ -364,6 +364,35 @@ TEST(Ruvia, http1_client_continue_wait_preserves_read_timeout_for_pending_upload
     });
 }
 
+TEST(Ruvia, http1_client_final_chunk_restarts_response_inactivity_after_continue_wait) {
+    run_scripted(
+        [](scripted_origin& origin) -> asio::awaitable<void> {
+        auto socket = co_await origin.acceptor().async_accept(asio::use_awaitable);
+        auto watched = origin.watch_scoped(socket.lowest_layer());
+        std::string buffered;
+        (void)co_await read_http_head(socket, buffered);
+        std::string body;
+        ruvia::http_request_trailers trailers;
+        co_await read_chunked_upload(socket, buffered, body, trailers);
+        EXPECT_EQ(trailers.field("x-end"), std::optional<std::string_view>("done"));
+        // Each wait fits the inactivity budget, but their sum does not.
+        asio::steady_timer delay(socket.get_executor(), 300ms);
+        co_await delay.async_wait(asio::use_awaitable);
+        co_await write_bytes(socket, http_ok("received", true));
+    },
+        [](ruvia::http_client_config& cfg) {
+        cfg.versions_.http2_ = false;
+        cfg.read_timeout_ = 500ms;
+    },
+        [](ruvia::http_client& client) -> ruvia::task<void> {
+        auto exchange = unwrap_client(co_await client.executor().post("/continue").upload({.expectation_ = ruvia::http_client_request_expectation::continue_, .continue_timeout_ = 300ms}));
+        const std::array trailers{ruvia::http_header_view{"X-End", "done"}};
+        check_client(co_await exchange.body().finish(trailers));
+        auto response = unwrap_client(co_await exchange.response());
+        EXPECT_EQ(response_text(unwrap_client(co_await response.bytes())), "received");
+    });
+}
+
 TEST(Ruvia, http1_client_reports_upload_length_failure_after_complete_early_response) {
     run_scripted(
         [](scripted_origin& origin) -> asio::awaitable<void> {

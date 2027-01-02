@@ -339,6 +339,22 @@ bool extract_sql_read_tags(std::string_view cursor, std::vector<std::string>& ou
             }
         } else if (token.kind_ == sql_token::kind_type::word) {
             const bool query_start = std::exchange(at_query_start, false);
+            // A raw subquery can acquire locks independently of the outer
+            // builder. A cache hit must never skip that operation.
+            if (token.is_word("FOR")) {
+                auto probe = cursor;
+                const auto mode = next_sql_token(probe, dialect);
+                if (mode.is_word("UPDATE") || mode.is_word("SHARE") ||
+                    (mode.is_word("KEY") && next_sql_token(probe, dialect).is_word("SHARE")) ||
+                    (mode.is_word("NO") && next_sql_token(probe, dialect).is_word("KEY") && next_sql_token(probe, dialect).is_word("UPDATE"))) {
+                    return false;
+                }
+            } else if (token.is_word("LOCK") && dialect == db_driver::mariadb) {
+                auto probe = cursor;
+                if (next_sql_token(probe, dialect).is_word("IN") && next_sql_token(probe, dialect).is_word("SHARE") && next_sql_token(probe, dialect).is_word("MODE")) {
+                    return false;
+                }
+            }
             if (sql_ascii_iequals(token.text_, "WITH")) {
                 auto probe = cursor;
                 const auto modifier = next_sql_token(probe, dialect);

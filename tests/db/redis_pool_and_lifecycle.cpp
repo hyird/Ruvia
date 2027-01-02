@@ -703,8 +703,8 @@ TEST(Ruvia, redis_host_install_bind_and_error_contracts) {
 
 TEST(Ruvia, redis_direct_decoder_can_cancel_its_own_connection) {
     using namespace ruvia;
-    for (const bool watched : {false, true}) {
-        std::vector<std::string> replies{"*4\r\n:1\r\n:2\r\n:3\r\n:4\r\n"};
+    for (const auto& [watched, foreign] : {std::pair{false, false}, std::pair{true, false}, std::pair{false, true}, std::pair{true, true}}) {
+        std::vector<std::string> replies{foreign ? "*4\r\n:5\r\n:2\r\n:3\r\n:4\r\n" : "*4\r\n:1\r\n:2\r\n:3\r\n:4\r\n"};
         if (watched) {
             replies.insert(replies.begin(), "+OK\r\n");
         }
@@ -717,7 +717,16 @@ TEST(Ruvia, redis_direct_decoder_can_cancel_its_own_connection) {
             static thread_local std::optional<stop_source> stop;
             struct cancelling_hash final {
                 std::size_t operator()(int key) const {
-                    stop->request_stop();
+                    if (key == 5) {
+                        // Publish the stop before returning from the decoder,
+                        // without letting the worker run its queued callback.
+                        std::thread sender([source = &*stop] {
+                            source->request_stop();
+                        });
+                        sender.join();
+                    } else if (key == 1) {
+                        stop->request_stop();
+                    }
                     return static_cast<std::size_t>(key);
                 }
             };
@@ -726,6 +735,7 @@ TEST(Ruvia, redis_direct_decoder_can_cancel_its_own_connection) {
             if (watched) {
                 auto transaction = redis.in_watched_transaction("k", [](redis_watch_session& tx) -> task<void> {
                     (void)co_await tx.command<result_type>("HGETALL", "k");
+                    ADD_FAILURE() << "Cancelled WATCH command delivered its reply";
                 });
                 co_await expect_redis_error(std::move(transaction), backend_error_code::cancelled);
             } else {

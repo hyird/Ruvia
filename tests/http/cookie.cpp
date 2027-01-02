@@ -354,7 +354,12 @@ TEST(Ruvia, set_cookie_parser_grammar_attributes_dates_and_fuzz) {
     const auto full = ruvia::parse_set_cookie("sid=abc; pAtH=/Api/%2f; dOmAiN=.MiXeD.Example; mAx-aGe=120; eXpIrEs=Thu, 29 fEb 2024 12:00:03 GMT; sEcUrE; hTtPoNlY");
     ASSERT_TRUE(full.has_value());
     EXPECT_TRUE(full->name() == "sid" && full->value() == "abc" && full->path() == "/Api/%2f" && full->domain() == "MiXeD.Example" && full->max_age_seconds() == 120 && full->expires() == sys_seconds{seconds{1'709'208'003}} && full->has(attr::secure) && full->secure() && !full->partitioned() && full->has(attr::http_only) && full->http_only() && !full->same_site() && !full->same_site_none() && !full->has(combined_mask));
-    EXPECT_TRUE(ruvia::parse_set_cookie("bad name=value")->name() == "bad name" && ruvia::parse_set_cookie("name=bad value")->value() == "bad value");
+    const auto spaced_name = ruvia::parse_set_cookie("bad name=value");
+    const auto spaced_value = ruvia::parse_set_cookie("name=bad value");
+    ASSERT_TRUE(spaced_name);
+    ASSERT_TRUE(spaced_value);
+    EXPECT_EQ(spaced_name->name(), "bad name");
+    EXPECT_EQ(spaced_value->value(), "bad value");
     const auto eq_p = ruvia::parse_set_cookie(" \tsid = part=one \t;; Path = /v=a ; Secure;");
     EXPECT_TRUE(eq_p && eq_p->name() == "sid" && eq_p->value() == "part=one" && eq_p->path() == "/v=a" && eq_p->has(attr::secure));
 
@@ -376,7 +381,9 @@ TEST(Ruvia, set_cookie_parser_grammar_attributes_dates_and_fuzz) {
     EXPECT_TRUE(ss_none && ss_none->path() == "/rel" && ss_none->same_site_none() && ss_none->same_site() == cookie_same_site::none && ss_lax && !ss_lax->same_site_none() && ss_lax->same_site() == cookie_same_site::lax && ss_strict && ss_strict->same_site() == cookie_same_site::strict && ss_unk && !ss_unk->same_site() && !ss_unk->same_site_none());
 
     for (const auto& [hdr, exp_ma] : std::array<std::pair<std::string_view, std::int64_t>, 4>{{{"sid=abc; Max-Age=999999999999999999999999999999999999", duration_cast<seconds>(days(400)).count()}, {"sid=abc; Max-Age=-999999999999999999999999999999999999", (std::numeric_limits<std::int64_t>::min)()}, {"sid=abc; Max-Age=-9223372036854775808", (std::numeric_limits<std::int64_t>::min)()}, {"sid=abc; Max-Age=-9223372036854775807", -(std::numeric_limits<std::int64_t>::max)()}}}) {
-        EXPECT_EQ(ruvia::parse_set_cookie(hdr)->max_age_seconds(), exp_ma) << hdr;
+        const auto parsed = ruvia::parse_set_cookie(hdr);
+        ASSERT_TRUE(parsed) << hdr;
+        EXPECT_EQ(parsed->max_age_seconds(), exp_ma) << hdr;
     }
     const auto ma_trail = ruvia::parse_set_cookie("sid=abc; Max-Age=60; Max-Age=999999999999999999999999suffix; Path=/api");
     EXPECT_TRUE(ma_trail && ma_trail->max_age_seconds() == 60 && ma_trail->path() == "/api");

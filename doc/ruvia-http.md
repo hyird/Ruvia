@@ -4626,7 +4626,7 @@ nghttp3 在帧层识别的格式错误（伪首部缺失或非法、连接专属
 | `max_stream_output_bytes_` | `settings_` | `256 * 1024` | 每条流从 `submit_data()` 到对端确认之间持有的 DATA 载荷上限；`submit_data()` 只接受放得下的前缀，停滞的对端不能使输出无界排队。为 0 时抛 `std::invalid_argument` |
 | `enable_connect_protocol_` | `http3_server_options` | `true` | 服务端通告 SETTINGS_ENABLE_CONNECT_PROTOCOL（RFC 9220 §3）；关闭时带 `:protocol` 的请求是畸形请求 |
 | `receive_origin_advertisements_` | `http3_client_options` | `false` | 客户端发布 ORIGIN 帧事件（仅应在已认证的 h3 源站连接上开启，RFC 9412） |
-| `enable_h3_datagram_` | `settings_` | `false` | 通告 SETTINGS_H3_DATAGRAM（RFC 9297 §2.1.1），`read_datagram()` 才接受 HTTP/3 Datagram；QUIC 拥有者还须通告非零 `max_datagram_frame_size` 传输参数 |
+| `enable_h3_datagram_` | `settings_` | `false` | 通告 SETTINGS_H3_DATAGRAM（RFC 9297 §2.1.1）。双方均须启用；若已收到对端 SETTINGS 且对端未启用，`read_datagram()` 收到活动请求的数据报时报告 `H3_DATAGRAM_ERROR` 连接错误。QUIC 拥有者还须通告非零 `max_datagram_frame_size` 传输参数 |
 | `own_data_events_` | `http3_codec_options` | `false` | 把 DATA 与 Datagram 复制进事件自有存储（当底层 QUIC 解密缓冲在回调返回前即失效时开启） |
 | `origins_` | `http3_server_options` | 空 | 服务端序列化 origin（RFC 9412 §2），在控制流 SETTINGS 之后立即以 ORIGIN 帧发送。借用至构造完成；内容不合法（载荷超 16384 字节等）时构造抛 `std::invalid_argument` |
 | `received_data_credit_sink_` / `received_data_credit_context_` | `http3_codec_options` | `nullptr` | 归还 DATA 额度的去向及上下文；为空时归还被丢弃 |

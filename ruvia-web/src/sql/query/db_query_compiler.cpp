@@ -1278,6 +1278,8 @@ private:
                 break;
             case db_source_kind::function:
                 output_.require_pg("table function");
+                // A typed call describes its arguments, not the tables it reads.
+                has_opaque_sql_ = true;
                 expr(s, value.expression_, depth + 1);
                 break;
         }

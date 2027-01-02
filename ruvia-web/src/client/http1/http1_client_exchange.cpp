@@ -123,6 +123,12 @@ task<void> http1_client_exchange::write(std::span<const asio::const_buffer> part
     if (!written.ok()) {
         throw_http_client_transport_error(written, "upstream closed while receiving the HTTP request");
     }
+    // The origin can wait for the terminating chunk and trailers before
+    // answering. Count that write just like an immediate body or data chunk.
+    if (shared_inactivity_armed_) {
+        deadlines_.on_send_progress(response_->informational_active());
+        restart_inactivity();
+    }
 }
 
 void http1_client_exchange::restart_inactivity() {
@@ -679,10 +685,6 @@ task<void> http1_client_exchange::run_tunnel(http_client_response_state& state_v
 task<void> http1_client_exchange::write_immediate(std::span<const asio::const_buffer> parts, http1_client_response_parser& parser, bool& completed, std::exception_ptr& failure) {
     try {
         co_await write(parts);
-        if (shared_inactivity_armed_) {
-            deadlines_.on_send_progress(response_->informational_active());
-            restart_inactivity();
-        }
         completed = true;
         const auto status = parser.complete_request_content();
         if (status == http1_client_request_content_completion_status::already_complete) {
@@ -743,10 +745,6 @@ task<void> http1_client_exchange::write_upload(http_client_response_state& state
                 if (upload.abandoned_) {
                     writer.abort();
                     co_return;
-                }
-                if (shared_inactivity_armed_) {
-                    deadlines_.on_send_progress(state_value.informational_active());
-                    restart_inactivity();
                 }
                 writer.commit_chunk();
                 upload.output_.acknowledge_chunk();

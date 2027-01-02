@@ -59,6 +59,11 @@ template <typename stream_type>
             output.acknowledge_chunk();
         } else if (output.end_requested_) {
             if (co_await stream.finish_upload() && !stopped()) {
+                // END_STREAM/FIN can be the only output after a continue
+                // wait. Start a fresh response wait at its local handoff.
+                if (upload && !response.flags_.head_ready_) {
+                    stream.read_progress();
+                }
                 output.finish();
             }
             co_return;

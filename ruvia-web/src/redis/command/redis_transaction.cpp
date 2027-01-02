@@ -31,16 +31,16 @@ enum class watched_tx_outcome : std::uint8_t {
     discarded,
 };
 
-task<void> unwatch(redis_connection& connection, slot_pool& slots, std::size_t slot, const operation_deadline& deadline, const stop_token& stop) {
-    slots.require_active(stop.stop_requested());
+}  // namespace
+
+task<void> redis_pool::unwatch(redis_connection& connection, const operation_deadline& deadline, const stop_token& stop) {
+    check_operation(deadline, stop);
     connection.write_buffer().assign("*1\r\n$7\r\nUNWATCH\r\n");
     co_await connection.write_request(deadline);
     auto reply = co_await connection.read_reply(deadline);
-    slots.throw_if_aborted(slot);
+    check_operation(deadline, stop);
     decode_redis_ok(std::move(reply));
 }
-
-}  // namespace
 
 void redis_pool::transaction_reply::throw_if_error(std::size_t command_count) const {
     // Only queued commands have a zero-based position in the user's batch.
@@ -58,10 +58,9 @@ public:
         slot_(slot),
         connection_(connection),
         deadline_(deadline),
-        slots_(pool.slots_),
         stop_(stop),
         watch_active_(watch_active),
-        scope_(slots_.worker()) {}
+        scope_(pool.worker()) {}
 
     [[nodiscard]] capability_scope& scope() noexcept {
         return scope_;
@@ -78,7 +77,7 @@ public:
             } else {
                 reply = co_await connection_.read_reply(deadline_);
             }
-            slots_.throw_if_aborted(slot_);
+            pool_.check_operation(deadline_, stop_);
             co_return reply;
         } catch (...) {
             connection_tainted_ = true;
@@ -96,7 +95,7 @@ public:
             if (!connection_.try_read_buffered_reply_direct(&sink, sink_failure)) {
                 co_await connection_.finish_direct_reply(deadline_, sink_failure);
             }
-            slots_.throw_if_aborted(slot_);
+            pool_.check_operation(deadline_, stop_);
         } catch (...) {
             connection_tainted_ = true;
             connection_.close();
@@ -138,7 +137,7 @@ public:
         scope_.seal();
         connection_tainted_ = true;
         try {
-            co_await unwatch(connection_, slots_, slot_, deadline_, stop_);
+            co_await pool_.unwatch(connection_, deadline_, stop_);
             watch_active_ = false;
             connection_tainted_ = false;
             outcome_ = watched_tx_outcome::discarded;
@@ -158,7 +157,7 @@ private:
             throw redis_error(backend_error_code::io_error, "watched transaction connection was tainted by an earlier failure");
         }
         try {
-            slots_.require_active(stop_.stop_requested());
+            pool_.check_operation(deadline_, stop_);
             connection_.require_idle();
         } catch (...) {
             connection_tainted_ = true;
@@ -172,7 +171,6 @@ private:
     std::size_t slot_;
     redis_connection& connection_;
     operation_deadline deadline_;
-    slot_pool& slots_;
     const stop_token& stop_;
     bool& watch_active_;
     bool command_active_{false};
@@ -202,7 +200,7 @@ task<void> run_redis_watched_session_discard(redis_watched_session& session) {
 task<redis_pool::transaction_reply> redis_pool::execute_transaction(std::size_t slot, redis_batch_wire& commands, const operation_deadline& deadline, const stop_token& stop) {
     // A foreign stop is visible before the worker runs its queued slot abort.
     // Do not start MULTI or submit EXEC across that handoff.
-    slots_.require_active(stop.stop_requested());
+    check_operation(deadline, stop);
     auto& connection = *connections_[slot];
     // Prepare the complete body before entering MULTI. Redis would execute
     // the commands outside a transaction if MULTI were rejected.
@@ -213,7 +211,7 @@ task<redis_pool::transaction_reply> redis_pool::execute_transaction(std::size_t 
     co_await connection.write_request(deadline);
     {
         auto reply = co_await connection.read_reply(deadline);
-        slots_.require_active(stop.stop_requested());
+        check_operation(deadline, stop);
         if (reply.is_error()) {
             co_return transaction_reply{0, std::move(reply)};
         }
@@ -233,7 +231,7 @@ task<redis_pool::transaction_reply> redis_pool::execute_transaction(std::size_t 
         if (!reply) {
             reply.emplace(co_await connection.read_reply(deadline));
         }
-        slots_.throw_if_aborted(slot);
+        check_operation(deadline, stop);
         if (index > count) {
             if (reply->is_error()) {
                 // Only EXECABORT confirms that Redis discarded MULTI. A
@@ -309,7 +307,7 @@ task<bool> redis_pool::execute_watched_transaction(
                     if (!watch_reply) {
                         watch_reply.emplace(co_await connection.read_reply(deadline_value));
                     }
-                    slots_.require_active(options.stop_token_.stop_requested());
+                    check_operation(deadline_value, options.stop_token_);
                     if (watch_reply->is_error()) {
                         connection_tainted = false;
                         throw redis_server_error(watch_reply->error());
@@ -366,7 +364,7 @@ task<bool> redis_pool::execute_watched_transaction(
                 // UNWATCH belongs to this attempt, not a new command budget.
                 if (watch_active && !connection_tainted && !deadline_value.expired() && connection.reusable_idle()) {
                     try {
-                        co_await unwatch(connection, slots_, slot, deadline_value, options.stop_token_);
+                        co_await unwatch(connection, deadline_value, options.stop_token_);
                         watch_active = false;
                     } catch (const std::bad_alloc&) {
                         report_unhandled_failure("cleaning up failed Redis WATCH", std::current_exception());

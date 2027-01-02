@@ -239,6 +239,9 @@ public:
         if (tracker_) {
             tracker_->written(bytes);
         }
+        if (bytes != 0) {
+            output_progress_ = true;
+        }
     }
 
     class output_wait_guard final {
@@ -301,10 +304,9 @@ public:
         return waiting_output_;
     }
 
-    // True once per wait, in the scanner's clock, when the wait has been
-    // observed for `inactivity` (write_timeout_) or its operation has run for
-    // `completion` (write_completion_timeout_). The first observation starts
-    // the wait clock; a wait outside any operation is its own operation.
+    // True once per wait when no DATA progress has been observed for
+    // `inactivity` or the whole operation has run for `completion`. The
+    // first scan starts the wait clock; a standalone wait is its own operation.
     [[nodiscard]] bool output_wait_expired(std::int64_t now_ms, const std::optional<timeout_duration>& inactivity, const std::optional<timeout_duration>& completion) noexcept;
 
     [[nodiscard]] worker_signal::wait_operation wait() {
@@ -325,6 +327,11 @@ private:
     bool stopped_{false};
     bool waiting_output_{false};
     bool output_wait_expired_{false};
+    bool output_progress_{false};
+#if defined(_WIN32) && defined(RUVIA_ENABLE_HTTP3)
+    std::uint64_t observed_body_bytes_{};
+#endif
+    std::int64_t output_last_progress_ms_{};
     std::optional<std::int64_t> output_wait_observed_ms_;
     std::optional<std::int64_t> output_operation_started_ms_;
     stop_registration parent_stop_{};

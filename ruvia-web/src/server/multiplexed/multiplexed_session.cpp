@@ -230,11 +230,28 @@ bool multiplexed_stream_signal::output_wait_expired(std::int64_t now_ms, const s
     if (!waiting_output_ || output_wait_expired_) {
         return false;
     }
-    if (!output_wait_observed_ms_.has_value()) {
+    // A single wait for FIN or output capacity can span many successful
+    // handoffs. Only this stream's DATA renews inactivity, never completion.
+#if defined(_WIN32) && defined(RUVIA_ENABLE_HTTP3)
+    // The UDP acceptor publishes receipts through the tracker rather than
+    // calling note_response_body_written() on another worker's stream.
+    if (inactivity) {
+        const auto bytes = tracker().snapshot().body_bytes_;
+        if (bytes != observed_body_bytes_) {
+            observed_body_bytes_ = bytes;
+            output_progress_ = true;
+        }
+    }
+#endif
+    if (!output_wait_observed_ms_) {
         output_wait_observed_ms_ = now_ms;
+        output_progress_ = true;
+    }
+    if (std::exchange(output_progress_, false)) {
+        output_last_progress_ms_ = now_ms;
     }
     const auto operation_started_ms = output_operation_started_ms_.value_or(*output_wait_observed_ms_);
-    output_wait_expired_ = (inactivity.has_value() && now_ms - *output_wait_observed_ms_ >= ceil_milliseconds(inactivity->value()).count()) || (completion.has_value() && now_ms - operation_started_ms >= ceil_milliseconds(completion->value()).count());
+    output_wait_expired_ = (inactivity.has_value() && now_ms - output_last_progress_ms_ >= ceil_milliseconds(inactivity->value()).count()) || (completion.has_value() && now_ms - operation_started_ms >= ceil_milliseconds(completion->value()).count());
     return output_wait_expired_;
 }
 

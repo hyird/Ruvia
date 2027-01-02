@@ -86,6 +86,7 @@ public:
     // asynchronous join waiter list. Guarded by `mutex_`.
     struct join_coordination final {
         detail::runtime_thread thread_;
+        std::thread::id launching_thread_{};
         bool joining_{false};
         bool joined_{false};
         async_join_awaiter* async_waiters_{nullptr};
@@ -252,9 +253,9 @@ public:
             return startup_.phase_ >= phase || state_locked() != worker_runtime_state::running || failure_.error_ != nullptr;
         };
         if (!resolved()) {
-            if (dispatcher_->is_current()) {
+            if (dispatcher_->is_current() || join_.launching_thread_ == std::this_thread::get_id()) {
                 lock.unlock();
-                throw std::logic_error("cannot wait for a pending worker runtime phase from its owner");
+                throw std::logic_error("cannot wait for a pending worker runtime phase from its owner or launcher");
             }
             startup_.phase_changed_.wait(lock, resolved);
         }
@@ -424,8 +425,9 @@ public:
                 // callers queue on the single joiner thread rather than spawning
                 // duplicates, and never hold mutex_ across thread creation.
                 owner->join_.async_running_ = true;
-                owner->join_.async_failure_ = nullptr;
+                auto previous_failure = std::exchange(owner->join_.async_failure_, nullptr);
                 lock.unlock();
+                previous_failure = nullptr;
 
                 try {
                     detail::runtime_thread([pinned = owner]() mutable noexcept {
@@ -525,7 +527,7 @@ public:
             // Wait for an external stop dispatch or failure hook before establishing
             // an owner and draining its work, even when our stop lost its transition.
             condition_.wait(lock, [this] {
-                return !join_.joining_ && stop_dispatch_thread_ == std::thread::id{} && failure_.hook_settled_on_current_thread();
+                return join_.launching_thread_ == std::thread::id{} && !join_.joining_ && stop_dispatch_thread_ == std::thread::id{} && failure_.hook_settled_on_current_thread();
             });
             if (join_.joined_) {
                 return;
@@ -561,6 +563,7 @@ public:
             bool active_{true};
         } guard{*this, joining_thread};
         if (drain_unstarted) {
+            const detail::join_dependency launch(*dispatcher_);
             try {
                 joining_thread = detail::runtime_thread(run_on_thread<false>, this);
             } catch (...) {
@@ -691,15 +694,29 @@ bool worker_runtime::start() {
     if (impl->state_locked() != worker_runtime_state::ready) {
         return false;
     }
+    // Thread construction (including std::thread's launch allocation) can
+    // reenter this runtime. Reserve the launch so join cannot mistake the
+    // unpublished handle for a cold worker and start a second runner.
+    impl->join_.launching_thread_ = std::this_thread::get_id();
     impl->state_.store(worker_runtime_state::running, std::memory_order_release);
+    lock.unlock();
+    const detail::join_dependency launch(*impl->dispatcher_);
+    detail::runtime_thread thread;
+    std::exception_ptr failure;
     try {
-        impl->join_.thread_ = detail::runtime_thread(impl_type::run_on_thread<true>, impl.get());
+        thread = detail::runtime_thread(impl_type::run_on_thread<true>, impl.get());
     } catch (...) {
-        const auto failure = std::current_exception();
-        lock.unlock();
+        failure = std::current_exception();
         (void)impl->record_failure(failure, impl_type::failure_delivery::rethrown);
         impl->request_stop();
-        throw;
+    }
+    lock.lock();
+    impl->join_.thread_ = std::move(thread);
+    impl->join_.launching_thread_ = {};
+    lock.unlock();
+    impl->condition_.notify_all();
+    if (failure) {
+        std::rethrow_exception(failure);
     }
     return true;
 }

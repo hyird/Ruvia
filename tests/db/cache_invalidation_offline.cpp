@@ -1541,6 +1541,10 @@ TEST(Ruvia, db_query_result_cache_table_shorthand_and_table_functions_fail_close
                                                                                                    {.rows_ = {"f2"}},
                                                                                                    {.rows_ = {"s1"}},
                                                                                                    {.rows_ = {"s2"}},
+                                                                                                   {.rows_ = {"typed1"}},
+                                                                                                   {.rows_ = {"typed2"}},
+                                                                                                   {.rows_ = {"locked1"}},
+                                                                                                   {.rows_ = {"locked2"}},
                                                                                                });
         run_cached_client(peer.config(), [](db_client& db) -> task<void> {
             const auto ex = db.executor();
@@ -1552,6 +1556,14 @@ TEST(Ruvia, db_query_result_cache_table_shorthand_and_table_functions_fail_close
             EXPECT_EQ(first_cell_str(co_await ex.with_cache({}).query(fn_q)), "f2");
             EXPECT_EQ(first_cell_str(co_await ex.with_cache({}).query(schema_fn_q)), "s1");
             EXPECT_EQ(first_cell_str(co_await ex.with_cache({}).query(schema_fn_q)), "s2");
+            pg_query typed;
+            typed.select(db_expr::column("x")).from_function(db_expr::call("fetch_records"), "f");
+            EXPECT_EQ(first_cell_str(co_await ex.with_cache({}).query(typed)), "typed1");
+            EXPECT_EQ(first_cell_str(co_await ex.with_cache({}).query(typed)), "typed2");
+            db_query locked;
+            locked.select(db_expr::raw_sql("(SELECT v FROM records LIMIT 1 FOR /* lock */ NO KEY UPDATE)"));
+            EXPECT_EQ(first_cell_str(co_await ex.with_cache({}).query(locked)), "locked1");
+            EXPECT_EQ(first_cell_str(co_await ex.with_cache({}).query(locked)), "locked2");
         });
     }
     {

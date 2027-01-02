@@ -2328,7 +2328,7 @@ ruvia::app().install(ruvia::use_http_client({
 - `max_cookie_bytes_`：Cookie jar 字节上限
 - `connect_timeout_`：每次准入后开始的建连时限；`nullopt` 时只受请求总期限和逐请求 `connect_` 约束
 - `write_timeout_`：每次传输写入的时限；普通 HTTP/1 请求头与即时正文共享一次写入
-- `read_timeout_`：响应读取无活动时限，每次收到字节重启；最终响应头前发送请求内容也重启；等待调用方消费缓冲正文时不算无活动；WebSocket 仅约束握手响应，不约束已建立会话等待下一条消息
+- `read_timeout_`：响应读取无活动时限，每次收到字节重启；最终响应头到达前，发送请求正文、末块或尾字段以及完成上传也会重启该时限，但不延长请求总期限。等待调用方消费缓冲正文时不算无活动；WebSocket 仅约束握手响应，不约束已建立会话等待下一条消息
 - `request_timeout_`：一次交换的总期限（准入、建连、请求传输、响应头与完整正文，含等待慢消费者）；到期以 timeout 失败并丢弃连接；操作自身超时只能收紧它；已接受 WebSocket 无隐式总寿命
 - `acquire_timeout_`：等待连接或流准入的时限，不含建连与握手；`request_timeout_` 为 `nullopt` 时也生效
 - `idle_timeout_`：池化 HTTP/1 连接或无流 HTTP/2 连接空闲这么久即关闭；空闲 HTTP/1 直接等待 socket 就绪，对端结束或发送字节即关闭
@@ -3677,7 +3677,7 @@ PostgreSQL 的 ISO `DATE` 在 `civil_date` 可表示的年份内返回原生日�
 
 编译期校验的诊断：SQL 含 NUL、`?` 与 `$n` 混用而 `driver` 为 `unspecified`、`$0` / 溢出等非法编号、占位符数与实参数不符，均为 `static_assert` 失败；方言与连接驱动不符在运行期抛 `std::invalid_argument`。校验只检查绑定契约，不检查语法或 schema。
 
-普通命令不读结果缓存。未配置缓存时 `with_cache` 抛 `db_error(not_configured)`；带写入 CTE 或行锁的查询仍执行 SQL，不读写条目。`query_and_count` 分别判断命中。
+普通命令不读结果缓存。未配置缓存时 `with_cache` 抛 `db_error(not_configured)`。使用缓存执行器时，结构化查询含写入 CTE 或显式行锁会抛 `std::invalid_argument`。PostgreSQL 表函数的依赖无法确定，或原始 SQL 片段中的子查询需要行锁时，每次都执行 SQL，不读写缓存条目。`query_and_count` 分别判断命中。
 
 `with_cache` 复制 ID 和标签并校验有效期，继承执行器的作用域、取消、超时和语句策略。
 

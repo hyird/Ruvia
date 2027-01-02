@@ -245,9 +245,13 @@ template <typename io_type>
     std::optional<response_file_failure> file_failure;
     std::exception_ptr failure;
     try {
+        std::optional<multiplexed_stream_signal::output_operation_guard> operation;
         if (auto* source = std::get_if<task<std::optional<response_file_failure>>>(&write)) {
             file_failure = co_await std::move(*source);
         } else if (const auto* data = std::get_if<multiplexed_data>(&write)) {
+            // The unsent suffix and its final handoff are one buffered
+            // response write, not two independent completion budgets.
+            operation.emplace(*io.stream_.signal());
             (void)co_await resume_multiplexed_data(io, *data);
         }
         if (state && state->committed() && !file_failure) {
