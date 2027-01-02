@@ -8,6 +8,7 @@
 #include <thread>
 
 #include <asio/buffer.hpp>
+#include <asio/error.hpp>
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/read.hpp>
@@ -15,6 +16,7 @@
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
+#include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "ruvia/context.h"
 #include "ruvia/router.h"
@@ -31,23 +33,22 @@ constexpr std::size_t conn_budget = 1024 * 1024, frag_size = 64 * 1024;
 class streaming_bounds_routes final {
 public:
     ruvia::task<void> echo_tunnel(ruvia::upgraded_context&, ruvia::http_tunnel& t) {
-        while (const auto c = co_await t.read()) {
-            if (!*c) {
-                break;
-            }
-            if (!(co_await t.write(**c))) {
+        for (;;) {
+            const auto chunk = co_await t.read();
+            if (!chunk) {
+                // Idle expiry closes the socket under the pending read.
+                EXPECT_TRUE(t.aborted() && (chunk.error() == asio::error::operation_aborted || chunk.error() == asio::error::bad_descriptor || chunk.error() == std::errc::operation_canceled)) << chunk.error();
                 co_return;
             }
+            if (!*chunk) {
+                co_return;
+            }
+            ruvia::http_client_test::check_client(co_await t.write(**chunk));
         }
     }
     ruvia::task<void> echo_ws(ruvia::upgraded_context&, ruvia::websocket& ws) {
-        while (auto m = co_await ws.read()) {
-            if (!*m) {
-                break;
-            }
-            if (!(co_await ws.send_borrowed(std::move(**m)))) {
-                co_return;
-            }
+        while (auto message = ruvia::http_client_test::unwrap_client(co_await ws.read())) {
+            ruvia::http_client_test::check_client(co_await ws.send_borrowed(std::move(*message)));
         }
     }
 };

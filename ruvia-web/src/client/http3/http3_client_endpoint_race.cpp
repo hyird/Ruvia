@@ -320,11 +320,11 @@ task<void> http3_client_connection::select_endpoint(bool allow_early, client_req
     worker_timer_registration deadline_timer;
     const auto arm_timeout = [&](const operation_deadline& bound) {
         if (const auto deadline = bound.deadline()) {
-            (void)deadline_timer.schedule(race.pool_.worker(), *deadline, [&race](worker_timer_status outcome) noexcept {
-                if (outcome == worker_timer_status::expired) {
-                    race.cancel(std::make_error_code(std::errc::timed_out));
-                }
-            });
+            if (!deadline_timer.schedule(race.pool_.worker(), *deadline, [&race](worker_timer_status outcome) noexcept {
+                race.cancel(outcome == worker_timer_status::expired ? std::make_error_code(std::errc::timed_out) : make_error_code(http_client_errc::closing));
+            })) {
+                throw_http_client_wait_failure(wait_status::worker_stopping, "HTTP/3 endpoint selection");
+            }
         }
     };
     std::chrono::steady_clock::time_point selection_started{};

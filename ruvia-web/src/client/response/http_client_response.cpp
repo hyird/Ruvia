@@ -884,11 +884,11 @@ task<void> detail::http_client_response_state::dispatch_informational(const oper
         stop_group cancellation{exchange_->informational_stop_, attempt().informational_abort_.token(), deadline_stop.token()};
         worker_timer_registration timer;
         if (const auto deadline = timeout.deadline()) {
-            (void)timer.schedule(memory_domain_.worker(), *deadline, [&deadline_stop](worker_timer_status outcome) noexcept {
-                if (outcome == worker_timer_status::expired) {
-                    deadline_stop.request_stop();
-                }
-            });
+            if (!timer.schedule(memory_domain_.worker(), *deadline, [&deadline_stop](worker_timer_status) noexcept {
+                deadline_stop.request_stop();
+            })) {
+                deadline_stop.request_stop();
+            }
         }
         if (timeout.expired()) {
             flags_.informational_failed_ = true;

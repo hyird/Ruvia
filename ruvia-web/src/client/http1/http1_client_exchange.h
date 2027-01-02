@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <exception>
 #include <span>
@@ -48,7 +49,7 @@ private:
     [[nodiscard]] bool publish_response_head(const http_client_request_storage& request, http_client_response_state& state_value, http1_parsed_client_response_head& head, std::size_t head_bytes);
     [[nodiscard]] task<void> receive_response_body(const http_client_request_storage& request, http_client_response_state& state_value, const http1_client_response_plan& plan, bool& head_notified);
     [[nodiscard]] task<void> wait_for_body_space(http_client_response_state& state_value);
-    void expire_tunnel() noexcept;
+    void arm_abort_timer(worker_timer_registration& timer, std::chrono::steady_clock::time_point deadline);
     [[nodiscard]] task<void> write_tunnel_output(http_client_output_queue& output, client_tcp_tunnel& tunnel, std::exception_ptr& failure);
     [[nodiscard]] task<void> run_tunnel(http_client_response_state& state_value);
     [[nodiscard]] task<void> write_immediate(std::span<const asio::const_buffer> parts, http1_client_response_parser& parser, bool& completed, std::exception_ptr& failure);

@@ -354,6 +354,7 @@ http_tunnel::status_snapshot http_tunnel_session_core::status_thunk(const void* 
     return {
         .connected_ = owner_value.connected(),
         .aborted_ = owner_value.aborted(),
+        .operations_pending_ = owner_value.lane_.scope().has_pending_operations(),
         .bytes_received_ = owner_value.bytes_received(),
         .bytes_sent_ = owner_value.bytes_sent(),
     };

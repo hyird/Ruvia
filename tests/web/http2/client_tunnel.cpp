@@ -291,7 +291,14 @@ TEST(Ruvia, http2_client_tunnel_and_capsule_lifecycle) {
                 // 2. Capsule stream binary/empty/cold-copy + non-datagram route rejection + owner destruction.
                 {
                     auto res = unwrap_client(co_await origin.connect("proxy.test").protocol("test-capsules").target("/capsules").open({.max_chunk_bytes_ = 1024}));
+                    if (!res.tunnel()) {
+                        throw std::runtime_error("capsule CONNECT rejected");
+                    }
                     EXPECT_EQ(res.tunnel()->header("Capsule-Protocol"), std::string_view("?1"));
+                    {
+                        [[maybe_unused]] auto pending = res.tunnel()->stream().write("raw");
+                        EXPECT_THROW((void)res.tunnel()->stream().capsules(), std::logic_error);
+                    }
                     auto stream = res.tunnel()->stream().capsules();
                     std::string bytes(4099, 'c');
                     auto w = stream.write(0x123456789ULL, bytes);

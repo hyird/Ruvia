@@ -134,13 +134,7 @@ void http1_client_exchange::restart_inactivity() {
     if (!deadline) {
         return;
     }
-    if (!inactivity_timer_.schedule(pool_.worker(), *deadline, [this, generation = connection_.generation_](worker_timer_status outcome) noexcept {
-        if (outcome == worker_timer_status::expired) {
-            connection_.cancel(generation, client_abort_reason::timeout);
-        }
-    })) {
-        throw_http_client_wait_failure(wait_status::worker_stopping, "HTTP/1 inactivity timer");
-    }
+    arm_abort_timer(inactivity_timer_, *deadline);
 }
 
 void http1_client_exchange::stop_inactivity() noexcept {
@@ -253,11 +247,7 @@ task<void> http1_client_exchange::run(const http_client_request_storage& request
             if (total.expired()) {
                 connection_.cancel(connection_.generation_, client_abort_reason::timeout);
             } else if (const auto deadline = total.deadline()) {
-                (void)upload_completion_timer.schedule(pool_.worker(), *deadline, [this, generation = connection_.generation_](worker_timer_status outcome) noexcept {
-                    if (outcome == worker_timer_status::expired) {
-                        connection_.cancel(generation, client_abort_reason::timeout);
-                    }
-                });
+                arm_abort_timer(upload_completion_timer, *deadline);
             }
         }
         if (upload != nullptr) {
@@ -522,20 +512,14 @@ task<void> http1_client_exchange::wait_for_body_space(http_client_response_state
         if (deadline && *deadline <= std::chrono::steady_clock::now()) {
             throw_body_timeout();
         }
-        bool expired = false;
         worker_timer_registration timer;
         if (deadline) {
-            (void)timer.schedule(pool_.worker(), *deadline, [&expired, &state_value](worker_timer_status outcome) noexcept {
-                if (outcome == worker_timer_status::expired) {
-                    expired = true;
-                    state_value.notify_producer_space();
-                }
-            });
+            arm_abort_timer(timer, *deadline);
         }
         co_await state_value.attempt().space_signal().wait();
         timer.cancel();
         connection_.throw_if_aborted();
-        if (expired || timeout.expired()) {
+        if (timeout.expired()) {
             throw_body_timeout();
         }
         if (state_value.flags_.abandoned_) {
@@ -544,9 +528,14 @@ task<void> http1_client_exchange::wait_for_body_space(http_client_response_state
     }
 }
 
-void http1_client_exchange::expire_tunnel() noexcept {
-    connection_.transport_.abort(client_abort_reason::timeout);
-    connection_.close();
+void http1_client_exchange::arm_abort_timer(worker_timer_registration& timer, std::chrono::steady_clock::time_point deadline) {
+    // Ordinary disarming is silent. A cancelled callback means the worker
+    // stopped its timer queue: wake socket and application-queue waits alike.
+    if (!timer.schedule(pool_.worker(), deadline, [this, generation = connection_.generation_](worker_timer_status outcome) noexcept {
+        connection_.cancel(generation, outcome == worker_timer_status::expired ? client_abort_reason::timeout : client_abort_reason::closing);
+    })) {
+        throw_http_client_wait_failure(wait_status::worker_stopping, "HTTP/1 exchange");
+    }
 }
 
 task<void> http1_client_exchange::write_tunnel_output(http_client_output_queue& output, client_tcp_tunnel& tunnel, std::exception_ptr& failure) {
@@ -559,16 +548,12 @@ task<void> http1_client_exchange::write_tunnel_output(http_client_output_queue& 
             }
             const auto write_timeout = deadlines_.single_write_deadline();
             if (write_timeout.expired()) {
-                expire_tunnel();
+                connection_.cancel(connection_.generation_, client_abort_reason::timeout);
                 connection_.throw_if_aborted();
             }
             worker_timer_registration write_timer;
             if (const auto deadline = write_timeout.deadline()) {
-                (void)write_timer.schedule(pool_.worker(), *deadline, [this](worker_timer_status outcome) noexcept {
-                    if (outcome == worker_timer_status::expired) {
-                        expire_tunnel();
-                    }
-                });
+                arm_abort_timer(write_timer, *deadline);
             }
             const auto ending = output.end_requested_ && !output.chunk_ready() ? http_stream_end::end_stream : http_stream_end::keep_open;
             std::size_t completed_bytes = 0;
@@ -616,15 +601,11 @@ task<void> http1_client_exchange::run_tunnel(http_client_response_state& state_v
     try {
         const auto& total = deadlines_.active_deadline();
         if (total.expired()) {
-            expire_tunnel();
+            connection.cancel(connection.generation_, client_abort_reason::timeout);
             connection.throw_if_aborted();
         }
         if (const auto deadline = total.deadline()) {
-            (void)lifetime_timer.schedule(pool_.worker(), *deadline, [this](worker_timer_status outcome) noexcept {
-                if (outcome == worker_timer_status::expired) {
-                    expire_tunnel();
-                }
-            });
+            arm_abort_timer(lifetime_timer, *deadline);
         }
         shared_inactivity_armed_ = deadlines_.active_inactivity_duration().has_value();
         restart_inactivity();
@@ -715,8 +696,10 @@ task<void> http1_client_exchange::write_upload(http_client_response_state& state
     try {
         worker_timer_registration continue_timer;
         if (!upload.content_released_) {
-            if (!continue_timer.schedule(pool_.worker(), deadline_after(upload.config_.continue_timeout_.value()), [&upload, &parser](worker_timer_status outcome) noexcept {
-                if (outcome == worker_timer_status::expired && !upload.output_.stopped_) {
+            if (!continue_timer.schedule(pool_.worker(), deadline_after(upload.config_.continue_timeout_.value()), [this, &upload, &parser](worker_timer_status outcome) noexcept {
+                if (outcome == worker_timer_status::cancelled) {
+                    connection_.cancel(connection_.generation_, client_abort_reason::closing);
+                } else if (!upload.output_.stopped_) {
                     parser.release_request_content();
                     upload.content_released_ = true;
                     upload.output_.notify_chunk();

@@ -355,11 +355,15 @@ bool http2_client_session::ended(std::uint64_t generation) const noexcept {
 }
 
 void http2_client_session::schedule_ping(std::uint64_t generation, std::chrono::steady_clock::time_point deadline) {
-    (void)ping_timer_.schedule(worker_, deadline, [this, generation](worker_timer_status outcome) noexcept {
+    if (!ping_timer_.schedule(worker_, deadline, [this, generation](worker_timer_status outcome) noexcept {
         if (outcome == worker_timer_status::expired) {
             check_liveness(generation);
+        } else {
+            fail(generation, {.status_ = client_transport_status::aborted, .abort_ = client_abort_reason::closing}, {});
         }
-    });
+    })) {
+        throw client_failure_exception(make_error_code(http_client_errc::closing), "HTTP/2 ping timer stopped");
+    }
 }
 
 void http2_client_session::check_liveness(std::uint64_t generation) noexcept {

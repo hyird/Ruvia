@@ -450,6 +450,11 @@ http_capsule_stream::http_capsule_stream(http_tunnel& tunnel, http_capsule_optio
     if (!tunnel.worker_.is_current()) {
         throw std::logic_error("capsule stream requires its owner worker");
     }
+    // A cold raw read could otherwise start after adaptation and invalidate
+    // the decoder's unconsumed view; a raw write could split a capsule.
+    if (tunnel.status_(tunnel.target_).operations_pending_) {
+        throw std::logic_error("cannot adapt an HTTP tunnel with pending operations");
+    }
     state_ = new detail::http_capsule_stream_state(tunnel, config);
     tunnel.adapted_ = true;
 }

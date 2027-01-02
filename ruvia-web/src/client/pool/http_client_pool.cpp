@@ -673,11 +673,14 @@ task<connection_type*> http_client_pool::acquire_connection(client_request_execu
             admission.enqueue();
         }
         if (const auto deadline = bound.deadline(); deadline && !timer.registered()) {
-            (void)timer.schedule(worker_, *deadline, [this](worker_timer_status outcome) noexcept {
-                if (outcome == worker_timer_status::expired) {
-                    admission_changed();
-                }
+            // A cancelled timer wakes the same loop. If still queued, the
+            // stopped timer queue rejects rearming instead of losing the bound.
+            const bool scheduled = timer.schedule(worker_, *deadline, [this](worker_timer_status) noexcept {
+                admission_changed();
             });
+            if (!scheduled) {
+                throw_http_client_wait_failure(wait_status::worker_stopping, "HTTP client connection pool acquire");
+            }
         }
         co_await admission_signal_.wait();
     }

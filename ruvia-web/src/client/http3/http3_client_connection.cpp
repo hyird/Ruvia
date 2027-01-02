@@ -361,9 +361,10 @@ task<void> http3_client_connection::migrate(ip_address local_address, std::uint1
         self.close(std::make_error_code(std::errc::operation_canceled));
     };
     worker_cancellation_registration cancellation(self.pool_.worker(), stop, cancel_migration);
+    bool worker_stopping = false;
     const auto check = [&] {
-        if (self.migration_cancelled_ || stop.stop_requested() || timeout.expired() || !self.open_ || self.retired_) {
-            const auto code = self.retired_
+        if (self.migration_cancelled_ || stop.stop_requested() || timeout.expired() || !self.open_ || self.retired_ || worker_stopping) {
+            const auto code = self.retired_ || worker_stopping
                 ? make_error_code(http_client_errc::closing)
                 : self.migration_cancelled_ || stop.stop_requested()
                 ? std::make_error_code(std::errc::operation_canceled)
@@ -394,7 +395,8 @@ task<void> http3_client_connection::migrate(ip_address local_address, std::uint1
     }
     worker_timer_registration timer;
     if (const auto deadline = timeout.deadline()) {
-        (void)timer.schedule(self.pool_.worker(), *deadline, [&self](worker_timer_status) noexcept {
+        worker_stopping = !timer.schedule(self.pool_.worker(), *deadline, [&self, &worker_stopping](worker_timer_status outcome) noexcept {
+            worker_stopping = outcome == worker_timer_status::cancelled;
             self.changed_.notify();
         });
     }
@@ -510,11 +512,11 @@ task<bool> http3_client_connection::send_datagram(http_client_response_state& re
         // Only a blocked submission needs a wakeup. Keep the original
         // deadline and reacquire the stream after each suspension.
         if (const auto deadline = bound.deadline(); deadline && !timer.registered()) {
-            (void)timer.schedule(self.pool_.worker(), *deadline, [&self](worker_timer_status outcome) noexcept {
-                if (outcome == worker_timer_status::expired) {
-                    self.changed_.notify();
-                }
-            });
+            if (!timer.schedule(self.pool_.worker(), *deadline, [&self](worker_timer_status) noexcept {
+                self.changed_.notify();
+            })) {
+                throw_http_client_wait_failure(wait_status::worker_stopping, "HTTP/3 datagram output");
+            }
         }
         co_await self.changed_.wait();
         item = response.bound_stream<http3_client_stream>();

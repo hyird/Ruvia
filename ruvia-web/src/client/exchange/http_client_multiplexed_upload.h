@@ -29,17 +29,22 @@ template <typename stream_type>
         return output.ended_ || output.stopped_ || stream.failed() || stream.retry_;
     };
     if (!ready) {
+        bool worker_stopping = false;
         worker_timer_registration continue_timer;
         if (upload) {
-            (void)continue_timer.schedule(stream.signal_.worker(), deadline_after(upload->config_.continue_timeout_.value()), [upload](worker_timer_status outcome) noexcept {
-                if (outcome == worker_timer_status::expired && !upload->output_.stopped_) {
-                    upload->content_released_ = true;
+            worker_stopping = !continue_timer.schedule(stream.signal_.worker(), deadline_after(upload->config_.continue_timeout_.value()), [upload, &worker_stopping](worker_timer_status outcome) noexcept {
+                if (!upload->output_.stopped_) {
+                    worker_stopping = outcome == worker_timer_status::cancelled;
+                    upload->content_released_ = !worker_stopping;
                     upload->output_.notify_chunk();
                 }
             });
         }
-        while (!ready && !stopped()) {
+        while (!ready && !stopped() && !worker_stopping) {
             co_await stream.signal_.wait();
+        }
+        if (worker_stopping) {
+            throw client_failure_exception(make_error_code(http_client_errc::closing), "HTTP request content wait stopped");
         }
     }
     if (stopped() || (upload && !stream.release_content())) {

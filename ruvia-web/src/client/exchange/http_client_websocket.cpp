@@ -398,12 +398,12 @@ task<tl::expected<websocket, http_client_failure>> http_client_websocket_request
         worker_timer_registration opening_timer;
         const auto connect_timeout = detail::constrain_http_client_timeout(pool.config().connect_timeout_, connect_limit);
         if (connect_timeout) {
-            (void)opening_timer.schedule(pool.worker(), deadline_after(connect_timeout->value()), [&opening_stop, &opening_expired](worker_timer_status outcome) noexcept {
-                if (outcome == worker_timer_status::expired) {
-                    opening_expired = true;
-                    opening_stop.request_stop();
-                }
-            });
+            if (!opening_timer.schedule(pool.worker(), deadline_after(connect_timeout->value()), [&opening_stop, &opening_expired](worker_timer_status outcome) noexcept {
+                opening_expired = outcome == worker_timer_status::expired;
+                opening_stop.request_stop();
+            })) {
+                co_return tl::unexpected(http_client_failure(make_error_code(http_client_errc::closing), "WebSocket opening timer stopped", std::nullopt, nullptr, false));
+            }
         }
         operation_options opening_options{.timeout_ = request.client_.options_.timeout_, .stop_token_ = opening_stop.token()};
         stored->set_headers(std::move(request.headers_));

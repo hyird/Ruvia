@@ -650,11 +650,11 @@ namespace {
     stop_group cancellation{request_stop, host_stop, deadline_stop.token()};
     worker_timer_registration timer;
     if (const auto deadline_value = total.deadline()) {
-        (void)timer.schedule(worker, *deadline_value, [&deadline_stop](worker_timer_status outcome) noexcept {
-            if (outcome == worker_timer_status::expired) {
-                deadline_stop.request_stop();
-            }
-        });
+        if (!timer.schedule(worker, *deadline_value, [&deadline_stop](worker_timer_status) noexcept {
+            deadline_stop.request_stop();
+        })) {
+            deadline_stop.request_stop();
+        }
     }
     const auto require_live_observer = [&]() {
         if (total.expired()) {

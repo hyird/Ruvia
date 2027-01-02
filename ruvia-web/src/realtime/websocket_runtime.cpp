@@ -307,15 +307,22 @@ void websocket_runtime_core::arm_liveness_timer() noexcept {
         return;
     }
     try {
-        (void)liveness_timer_.schedule(worker_, std::chrono::steady_clock::now() + *interval, [this](worker_timer_status outcome) noexcept {
-            if (outcome != worker_timer_status::expired || liveness_stopped_) {
+        const bool scheduled = liveness_timer_.schedule(worker_, std::chrono::steady_clock::now() + *interval, [this](worker_timer_status outcome) noexcept {
+            if (liveness_stopped_) {
+                return;
+            }
+            if (outcome == worker_timer_status::cancelled) {
+                abort();
                 return;
             }
             heartbeat_tick(steady_now_ms());
             arm_liveness_timer();
         });
+        if (!scheduled) {
+            abort();
+        }
     } catch (...) {
-        abort_transport(websocket_termination::aborted, transport_abort_mode::follow_protocol);
+        fail_background(std::current_exception());
     }
 }
 

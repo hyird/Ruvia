@@ -689,12 +689,17 @@ void http3_client_connection::session::arm_expiry() {
     if (time == UINT64_MAX) {
         return;
     }
-    (void)expiry_.schedule(pool_.worker(), http3_quic_steady_time(time), [this](worker_timer_status outcome) noexcept {
+    const bool scheduled = expiry_.schedule(pool_.worker(), http3_quic_steady_time(time), [this](worker_timer_status outcome) noexcept {
         armed_expiry_ = UINT64_MAX;
         if (outcome == worker_timer_status::expired) {
             writer_.notify();
+        } else {
+            close(make_error_code(http_client_errc::closing));
         }
     });
+    if (!scheduled) {
+        close(make_error_code(http_client_errc::closing));
+    }
 }
 
 task<void> http3_client_connection::session::write_packets() {
@@ -768,6 +773,9 @@ task<void> http3_client_connection::session::write_packets() {
                 break;
             }
             arm_expiry();
+            if (!open_) {
+                break;
+            }
             if (burst == 32) {
                 co_await yield(pool_.worker());
             } else {
@@ -784,13 +792,13 @@ task<void> http3_client_connection::session::write_packets() {
 task<void> http3_client_connection::session::drain_and_reset_previous(const operation_deadline& acquire_bound, stop_token stop, const bool* abandoned) {
     // A completed wire stream can still own a suspended upload or callback.
     // Never reuse its ID or replace its codec until the driver detaches.
+    bool worker_stopping = false;
     worker_timer_registration drain_timer;
     if (!streams_.active_.empty() || io_tasks_ != 0 || borrowed_operations_ != 0) {
         if (const auto deadline = acquire_bound.deadline()) {
-            (void)drain_timer.schedule(pool_.worker(), *deadline, [this](worker_timer_status outcome) noexcept {
-                if (outcome == worker_timer_status::expired) {
-                    changed_.notify();
-                }
+            worker_stopping = !drain_timer.schedule(pool_.worker(), *deadline, [this, &worker_stopping](worker_timer_status outcome) noexcept {
+                worker_stopping = outcome == worker_timer_status::cancelled;
+                changed_.notify();
             });
         }
     }
@@ -801,7 +809,7 @@ task<void> http3_client_connection::session::drain_and_reset_previous(const oper
         if (acquire_bound.expired()) {
             throw client_failure_exception(std::make_error_code(std::errc::timed_out), "HTTP/3 connection drain wait timed out");
         }
-        if (retired_) {
+        if (retired_ || worker_stopping) {
             throw client_failure_exception(make_error_code(http_client_errc::closing), "HTTP/3 client stopped");
         }
     };
@@ -997,11 +1005,11 @@ task<void> http3_client_connection::session::connect_handshake(std::string_view 
     check_connect_state(connect_bound, stop, abandoned);
     worker_timer_registration timer;
     if (const auto deadline = connect_bound.deadline()) {
-        (void)timer.schedule(pool_.worker(), *deadline, [this](worker_timer_status outcome) noexcept {
-            if (outcome == worker_timer_status::expired) {
-                close(std::make_error_code(std::errc::timed_out));
-            }
-        });
+        if (!timer.schedule(pool_.worker(), *deadline, [this](worker_timer_status outcome) noexcept {
+            close(outcome == worker_timer_status::expired ? std::make_error_code(std::errc::timed_out) : make_error_code(http_client_errc::closing));
+        })) {
+            throw_http_client_wait_failure(wait_status::worker_stopping, "HTTP/3 connect");
+        }
     }
     build_quic_and_tls_session(host, allow_early, connect_bound);
     co_await start_io_and_await_ready(connect_bound, stop, abandoned);

@@ -692,6 +692,7 @@ http_tunnel::status_snapshot http_client_tunnel_state::status(const void* target
     return {
         .connected_ = is_connected,
         .aborted_ = is_aborted,
+        .operations_pending_ = state.body_operation_scope_.has_pending_operations() || output.output_scope_.has_pending_operations(),
         .bytes_received_ = tunnel->bytes_received_,
         .bytes_sent_ = tunnel->bytes_sent_,
     };

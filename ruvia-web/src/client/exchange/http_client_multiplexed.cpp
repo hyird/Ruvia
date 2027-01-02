@@ -111,25 +111,32 @@ void multiplexed_client_stream::schedule() {
     }
     timer_.cancel();
     timer_at_.reset();
-    if (deadline && timer_.schedule(signal_.worker(), *deadline, [this](worker_timer_status outcome) noexcept {
+    if (!deadline) {
+        return;
+    }
+    if (!timer_.schedule(signal_.worker(), *deadline, [this](worker_timer_status outcome) noexcept {
         on_timer(outcome);
     })) {
-        timer_at_ = deadline;
+        throw_http_client_wait_failure(wait_status::worker_stopping, "HTTP stream");
     }
+    timer_at_ = deadline;
 }
 
 void multiplexed_client_stream::on_timer(worker_timer_status outcome) noexcept {
     timer_at_.reset();
-    if (outcome != worker_timer_status::expired || failed()) {
+    if (failed()) {
         return;
     }
-    if (deadlines_.expired()) {
+    if (outcome == worker_timer_status::expired && deadlines_.expired()) {
         response_.visit_stream([](auto& stream) noexcept {
             stream.timeout();
         });
         return;
     }
     try {
+        if (outcome == worker_timer_status::cancelled) {
+            throw_http_client_wait_failure(wait_status::worker_stopping, "HTTP stream");
+        }
         schedule();
     } catch (...) {
         response_.visit_stream([](auto& stream) noexcept {

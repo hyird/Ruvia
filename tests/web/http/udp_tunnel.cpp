@@ -43,6 +43,10 @@ class udp_tunnel_controller final {
 public:
     ruvia::task<void> retain_capsule(ruvia::upgraded_context& c, ruvia::http_tunnel& t) {
         auto& ret = c.worker_state<retained_results>();
+        {
+            [[maybe_unused]] auto pending = t.read_text();
+            EXPECT_THROW((void)t.capsules(), std::logic_error);
+        }
         std::optional stream(t.capsules());
         unsigned rej = 0, exp = 0;
         const auto sync = [&](auto fn) {

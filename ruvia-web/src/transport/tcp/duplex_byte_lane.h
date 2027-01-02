@@ -60,6 +60,10 @@ public:
         return operations_;
     }
     capability_scope& scope() && = delete;
+    [[nodiscard]] const capability_scope& scope() const& noexcept RUVIA_LIFETIMEBOUND {
+        return operations_;
+    }
+    const capability_scope& scope() const&& = delete;
 
     template <typename value_type>
     [[nodiscard]] task<value_type> attach(task<value_type>&& operation) & RUVIA_LIFETIMEBOUND {
