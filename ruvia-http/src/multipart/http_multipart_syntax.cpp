@@ -485,9 +485,12 @@ struct fragment_number final {
     return !text.starts_with(enclosing.value()) && multipart_boundary::try_parse(text).has_value();
 }
 
-[[nodiscard]] std::optional<multipart_boundary> consume_multipart_boundary(std::string_view& input) noexcept {
+[[nodiscard]] std::optional<multipart_boundary> parse_boundary_value(std::string_view input) noexcept {
     if (!input.starts_with('"')) {
-        return multipart_boundary::try_parse(consume_http_parameter_value(input));
+        return multipart_boundary::try_parse(input);
+    }
+    if (input.find('\\') == std::string_view::npos) {
+        return multipart_boundary::try_parse(input.substr(1, input.size() - 2));
     }
     std::array<char, max_multipart_boundary_size> decoded;
     std::size_t size = 0;
@@ -502,7 +505,6 @@ struct fragment_number final {
     if (!cursor.closed()) {
         return std::nullopt;
     }
-    input.remove_prefix(cursor.consumed());
     return multipart_boundary::try_parse({decoded.data(), size});
 }
 
@@ -541,30 +543,32 @@ multipart_requirements::multipart_requirements(std::string_view subtype) noexcep
     }
 }
 
-std::string_view multipart_requirements::consume(std::string_view key, std::string_view& remaining, std::optional<multipart_boundary>* boundary) noexcept {
+// The enclosing grammar has already consumed one Token or quoted String.
+bool multipart_requirements::accept(std::string_view key, std::string_view value, std::optional<multipart_boundary>* boundary) noexcept {
+    if (value.empty()) {
+        return false;
+    }
     if (http_ascii_equals_ignore_case(key, "boundary")) {
-        const auto before = remaining;
-        auto parsed = consume_multipart_boundary(remaining);
+        auto parsed = parse_boundary_value(value);
         if (!parsed) {
-            return {};
+            return false;
         }
         if (boundary) {
             *boundary = std::move(parsed);
         }
-        return before.substr(0, before.size() - remaining.size());
+        return true;
     }
-    const auto value = consume_http_parameter_value(remaining);
     const bool media_type = names_media_type(key);
-    if (value.empty() || (!media_type && !(micalg_ && http_ascii_equals_ignore_case(key, "micalg")))) {
-        return value;
+    if (!media_type && !(micalg_ && http_ascii_equals_ignore_case(key, "micalg"))) {
+        return true;
     }
     const auto section = http_parameter_section(value);
     const message_parameter::cursor cursor{std::span(&section, 1)};
     if (media_type) {
-        return valid_parameter_media_type(cursor, std::exchange(media_type_key_, {})) ? value : std::string_view{};
+        return valid_parameter_media_type(cursor, std::exchange(media_type_key_, {}));
     }
     micalg_ = false;
-    return valid_micalg(cursor) ? value : std::string_view{};
+    return valid_micalg(cursor);
 }
 
 std::optional<multipart_boundary> multipart_boundary_from_parameters(std::string_view suffix, std::string_view subtype) noexcept {
@@ -572,7 +576,7 @@ std::optional<multipart_boundary> multipart_boundary_from_parameters(std::string
     std::optional<multipart_boundary> boundary;
     http_mime_parameter_names parameter_names;
     const bool valid = consume_http_parameters(suffix, [&](std::string_view key, std::string_view& remaining) noexcept {
-        return parameter_names.record(key) && !required.consume(key, remaining, &boundary).empty();
+        return parameter_names.record(key) && required.accept(key, consume_http_parameter_value(remaining), &boundary);
     });
     if (!valid || !required.media_type_key_.empty() || required.micalg_) {
         return std::nullopt;

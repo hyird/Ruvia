@@ -343,6 +343,15 @@ TEST(Ruvia, patch_and_query_advertisements_use_distinct_response_grammars) {
     }
 }
 
+TEST(Ruvia, accept_query_validates_media_constraints_in_both_structured_text_forms) {
+    for (const auto value : {"text/csv;header=present", R"("TEXT/CSV";header="absent")", "multipart/related;type=text/html", R"(multipart/related;type="text/html")", "multipart/*;boundary=a:b", R"(multipart/signed;micalg="a,b")", "multipart/encrypted;protocol=application/example", "multipart/report;report-type=delivery-status", "text/plain;header=yes, multipart/mixed"}) {
+        EXPECT_TRUE(is_valid_http_response_field("Accept-Query", value)) << value;
+    }
+    for (const auto value : {"text/csv;header=yes", R"(text/plain, "text/csv";header="")", "multipart/related;type=text", R"(multipart/related;type="text/*")", "multipart/*;boundary=wrong!", R"(multipart/mixed;boundary="bad ")", R"(multipart/signed;micalg="a,,b")", "multipart/encrypted;protocol=a/*", "multipart/report;report-type=message/status"}) {
+        EXPECT_FALSE(is_valid_http_response_field("Accept-Query", value)) << value;
+    }
+}
+
 TEST(Ruvia, authentication_info_is_a_response_parameter_list_including_in_trailers) {
     for (const auto name : {"Authentication-Info", "proxy-authentication-info"}) {
         SCOPED_TRACE(name);

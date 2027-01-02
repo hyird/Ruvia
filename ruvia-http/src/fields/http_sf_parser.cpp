@@ -124,35 +124,6 @@ bool http_sf_parser::finish_member() noexcept {
     return !empty();
 }
 
-bool http_sf_parser::parameters() noexcept {
-    if (!consume(';')) {
-        return true;
-    }
-    http_sf_keys<max_parameters_> keys;
-    std::size_t count = 0;
-    do {
-        spaces();
-        const auto key = read_key();
-        if (mode_ == mode::recipient) {
-            if (key.empty() || ++count > max_parameters_) {
-                return false;
-            }
-        } else if (!keys.add(key) || (mode_ == mode::generate_text_list && key == "q")) {
-            // Accept-Query maps media parameters only, never Accept weights (RFC 10008 §3, RFC 9110 §12.5.1).
-            return false;
-        }
-        if (consume('=')) {
-            http_sf_value parameter;
-            if (!item(parameter) || (mode_ != mode::recipient && parameter.boolean() == true)) {
-                return false;
-            }
-        } else if (mode_ == mode::generate_text_list) {
-            return false;  // A bare parameter denotes Boolean true.
-        }
-    } while (consume(';'));
-    return mode_ == mode::recipient || keys.unique();
-}
-
 bool http_sf_parser::member(http_sf_value& value) noexcept {
     if (!consume('(')) {
         return item(value) && parameters();

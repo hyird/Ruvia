@@ -200,7 +200,10 @@ struct http_media_type_parameters final {
                 quality_ = parsed.value_or(0);
                 return true;
             }
-            const auto parameter_value = multipart ? multipart->consume(name, remaining) : consume_http_parameter_value(remaining);
+            const auto parameter_value = consume_http_parameter_value(remaining);
+            if (multipart && !multipart->accept(name, parameter_value)) {
+                return false;
+            }
             if (candidates) {
                 // Track constraints by offer slot, never by borrowing range text.
                 ++size_;
@@ -1068,7 +1071,23 @@ bool valid_generated_accept_query(std::string_view value) noexcept {
     do {
         http_sf_value item;
         http_media_type_parts range;
-        if (!parser.item(item) || !http_parse_media_type_token(item.borrowed_, media_token_use::range, range) || !parser.parameters() || !parser.finish_member()) {
+        if (!parser.item(item) || !http_parse_media_type_token(item.borrowed_, media_token_use::range, range)) {
+            return false;
+        }
+        std::optional<multipart_requirements> multipart;
+        if (http_ascii_equals_ignore_case(range.type_, "multipart")) {
+            multipart.emplace(range.subtype_);
+        }
+        const auto valid_parameter = [&](std::string_view key, std::string_view argument) noexcept {
+            if (key == "q") {
+                return false;
+            }
+            if (multipart) {
+                return multipart->accept(key, argument);
+            }
+            return key != "header" || !range.equals("text", "csv") || valid_http_csv_header(argument);
+        };
+        if (!parser.parameters(valid_parameter) || !parser.finish_member()) {
             return false;
         }
     } while (!parser.empty());

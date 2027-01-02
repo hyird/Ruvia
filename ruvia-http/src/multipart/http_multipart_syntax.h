@@ -21,7 +21,7 @@ struct multipart_requirements final {
 
     explicit multipart_requirements(std::string_view subtype) noexcept;
 
-    [[nodiscard]] std::string_view consume(std::string_view key, std::string_view& remaining, std::optional<multipart_boundary>* boundary = nullptr) noexcept;
+    [[nodiscard]] bool accept(std::string_view key, std::string_view value, std::optional<multipart_boundary>* boundary = nullptr) noexcept;
 
     [[nodiscard]] bool names_media_type(std::string_view name) const noexcept {
         return !media_type_key_.empty() && http_ascii_equals_ignore_case(name, media_type_key_);

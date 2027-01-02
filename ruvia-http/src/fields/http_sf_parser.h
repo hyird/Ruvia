@@ -7,6 +7,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <type_traits>
 
 #include "ruvia/http_header_views.h"
 
@@ -107,7 +108,42 @@ public:
     [[nodiscard]] bool finish_member() noexcept;
     [[nodiscard]] std::optional<bool> boolean_item() noexcept;
     [[nodiscard]] bool item(http_sf_value& value) noexcept;
-    [[nodiscard]] bool parameters() noexcept;
+    // Generated values occupy one contiguous line. Pass their wire spelling
+    // (including String quotes) to the field-specific parameter grammar.
+    template <typename validator = std::nullptr_t>
+    [[nodiscard]] bool parameters(validator validate = nullptr) noexcept {
+        if (!consume(';')) {
+            return true;
+        }
+        http_sf_keys<max_parameters_> keys;
+        std::size_t count = 0;
+        do {
+            spaces();
+            const auto key = read_key();
+            if (mode_ == mode::recipient) {
+                if (key.empty() || ++count > max_parameters_) {
+                    return false;
+                }
+            } else if (!keys.add(key)) {
+                return false;
+            }
+            if (consume('=')) {
+                const auto start = remaining_;
+                http_sf_value parameter;
+                if (!item(parameter) || (mode_ != mode::recipient && parameter.boolean() == true)) {
+                    return false;
+                }
+                if constexpr (!std::is_same_v<validator, std::nullptr_t>) {
+                    if (!validate(key, start.substr(0, start.size() - remaining_.size()))) {
+                        return false;
+                    }
+                }
+            } else if (mode_ == mode::generate_text_list) {
+                return false;  // A bare parameter denotes Boolean true.
+            }
+        } while (consume(';'));
+        return mode_ == mode::recipient || keys.unique();
+    }
     [[nodiscard]] std::string_view key() noexcept;
     [[nodiscard]] bool dictionary_value(http_sf_value& value) noexcept;
 
