@@ -28,6 +28,8 @@ struct http_media_type_parts final {
 };
 
 enum class http_media_type_use { syntax,
+    range_syntax,
+    received_accept,
     content_type,
     generated_content_type,
     generated_accept_patch,

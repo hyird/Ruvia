@@ -114,11 +114,13 @@ struct charset_match final {
     return !actual.empty() && http_media_parameter_value_equals(actual, expected, parameter_comparison::ascii_insensitive);
 }
 
-enum class parameter_role : std::uint8_t { media_type,
-    checked_media_type,
-    generated_media_type,
-    range,
-    generated_range };
+[[nodiscard]] bool is_media_range(http_media_type_use use) noexcept {
+    return use == http_media_type_use::range_syntax || use == http_media_type_use::received_accept || use == http_media_type_use::generated_accept;
+}
+
+[[nodiscard]] bool is_representation(http_media_type_use use) noexcept {
+    return use == http_media_type_use::content_type || use == http_media_type_use::generated_content_type;
+}
 
 // An advertisement may constrain either fragment count independently.
 [[nodiscard]] bool valid_fragment_range(std::string_view number, std::string_view total) noexcept {
@@ -131,7 +133,7 @@ enum class parameter_role : std::uint8_t { media_type,
 // RFC 2046 §5.2.3: advertisements constrain only the supplied parameters.
 // Resolve access-type after collecting them: it can follow mode or site.
 [[nodiscard]] bool valid_external_body(const auto& lookup, http_media_type_use use) noexcept {
-    const bool representation = use == http_media_type_use::content_type || use == http_media_type_use::generated_content_type;
+    const bool representation = is_representation(use);
     const auto access = lookup("access-type");
     if ((representation && access.empty()) || access == "\"\"") {
         return false;
@@ -189,7 +191,10 @@ enum class parameter_role : std::uint8_t { media_type,
 }
 
 // HTTP and Structured Fields supply the same token or quoted spelling.
-[[nodiscard]] bool valid_registered_parameter(const http_media_type_parts& parts, std::string_view name, std::string_view value, parameter_role role) noexcept {
+[[nodiscard]] bool valid_registered_parameter(const http_media_type_parts& parts, std::string_view name, std::string_view value, http_media_type_use use) noexcept {
+    if (use == http_media_type_use::syntax || use == http_media_type_use::range_syntax) {
+        return true;
+    }
     if (!http_ascii_equals_ignore_case(parts.type_, "text")) {
         if (http_ascii_equals_ignore_case(parts.subtype_, "http") && (http_ascii_equals_ignore_case(parts.type_, "message") || http_ascii_equals_ignore_case(parts.type_, "application"))) {
             return valid_encapsulated_http_parameter(name, value);
@@ -211,7 +216,7 @@ enum class parameter_role : std::uint8_t { media_type,
         return http_ascii_equals_ignore_case(parts.subtype_, "vcard") ? parameter_is(value, "utf-8") : valid_http_text_charset(value);
     }
     // RFC 3676 §4 defines fallbacks for unknown values on receipt only.
-    if (role != parameter_role::checked_media_type && http_ascii_equals_ignore_case(parts.subtype_, "plain") && http_ascii_equals_ignore_case(name, "format")) {
+    if (use != http_media_type_use::content_type && http_ascii_equals_ignore_case(parts.subtype_, "plain") && http_ascii_equals_ignore_case(name, "format")) {
         return parameter_is(value, "fixed") || parameter_is(value, "flowed");
     }
     if (http_ascii_equals_ignore_case(parts.subtype_, "markdown")) {
@@ -232,6 +237,10 @@ struct media_candidates final {
     std::size_t size_{0};
 
     bool more_{false};
+
+    [[nodiscard]] auto active() noexcept {
+        return std::span(offers_).first(size_);
+    }
 
     [[nodiscard]] bool constrain(std::string_view name, std::string_view value, bool open = false) noexcept;
     void resume(std::span<media_offer> offers, std::string_view item, std::string_view& suffix) noexcept;
@@ -300,7 +309,7 @@ struct http_media_type_parameters final {
         return slots;
     }
 
-    [[nodiscard]] bool parse(std::string_view suffix, const http_media_type_parts& parts, parameter_role role = parameter_role::media_type, media_candidates* candidates = nullptr, multipart_requirements* multipart = nullptr) noexcept {
+    [[nodiscard]] bool parse(std::string_view suffix, const http_media_type_parts& parts, http_media_type_use use, media_candidates* candidates = nullptr, multipart_requirements* multipart = nullptr) noexcept {
         if (suffix.empty()) {
             return true;
         }
@@ -310,7 +319,7 @@ struct http_media_type_parameters final {
                 return false;
             }
             // A weight counts against the cap but never constrains the offer.
-            if ((role == parameter_role::range || role == parameter_role::generated_range) && http_ascii_equals_ignore_case(name, "q")) {
+            if (is_media_range(use) && http_ascii_equals_ignore_case(name, "q")) {
                 if (quality_) {
                     return false;
                 }
@@ -319,7 +328,7 @@ struct http_media_type_parameters final {
                 const auto end = http_find_unquoted_delimiter(remaining, 0, ';');
                 // RFC 9110 §12.5.1: generate weight last, but on receipt
                 // honor media parameters even when they follow the weight.
-                if (role == parameter_role::generated_range && end != remaining.size()) {
+                if (use == http_media_type_use::generated_accept && end != remaining.size()) {
                     return false;
                 }
                 const auto parsed = parse_negotiation_quality(http_trim_ows(remaining.substr(0, end)), field_role);
@@ -348,10 +357,7 @@ struct http_media_type_parameters final {
                 return candidates->constrain(name, fragment, true);
             }
             const auto index = first_ + size_;
-            if (index == max_media_parameters || parameter_value.empty()) {
-                return false;
-            }
-            if (role != parameter_role::media_type && role != parameter_role::range && !valid_registered_parameter(parts, name, parameter_value, role)) {
+            if (index == max_media_parameters || parameter_value.empty() || !valid_registered_parameter(parts, name, parameter_value, use)) {
                 return false;
             }
             auto& head = heads_[bucket(name)];
@@ -439,39 +445,32 @@ struct http_media_type_parameters final {
     }
 };
 
-enum class media_token_use { concrete,
-    range,
-    received_accept };
-
-[[nodiscard]] bool http_parse_media_type_token(borrowed_text input, media_token_use use, http_media_type_parts& parts) noexcept {
+[[nodiscard]] bool http_parse_media_type_token(borrowed_text input, http_media_type_use use, http_media_type_parts& parts) noexcept {
     const auto token = input.view();
     const auto slash = token.find('/');
     if (slash == std::string_view::npos) {
-        if (use != media_token_use::received_accept || token != "*") {
+        if (use != http_media_type_use::received_accept || token != "*") {
             return false;
         }
         parts = {"*", "*"};
         return true;
     }
     parts = {token.substr(0, slash), token.substr(slash + 1)};
-    if (use == media_token_use::received_accept) {
+    if (use == http_media_type_use::received_accept) {
         parts.type_ = http_trim_ows(parts.type_);
         skip_http_ows(parts.subtype_);
     }
-    const bool range = use != media_token_use::concrete;
+    const bool range = is_media_range(use);
     if (parts.type_ == "*") {
         return range && parts.subtype_ == "*";
     }
     return is_valid_http_header_name(parts.type_) && (parts.subtype_ == "*" ? range : is_valid_http_header_name(parts.subtype_));
 }
 
-[[nodiscard]] inline bool http_parse_media_type(std::string_view value, http_media_type_parts& parts, http_media_type_parameters& parameters) noexcept {
-    const auto [token, suffix] = split_http_field_parameters(value);
-    return http_parse_media_type_token(token, media_token_use::concrete, parts) && parameters.parse(suffix, parts);
+[[nodiscard]] bool http_parse_media_type(borrowed_text value, http_media_type_parts& parts, http_media_type_parameters& parameters, http_media_type_use use = http_media_type_use::syntax) noexcept {
+    const auto [token, suffix] = split_http_field_parameters(value.view());
+    return http_parse_media_type_token(token, use, parts) && parameters.parse(suffix, parts, use);
 }
-
-template <http_temporary_owning_char_string value_type>
-bool http_parse_media_type(value_type&&, http_media_type_parts&, http_media_type_parameters&) = delete;
 
 // https://www.iana.org/assignments/character-sets/character-sets-1.csv
 // One group per MIBenum. Names after a comma are local negotiation
@@ -1060,15 +1059,14 @@ bool media_offer::constrain(std::string_view name, std::string_view value, bool 
 }
 
 bool media_candidates::constrain(std::string_view name, std::string_view value, bool open) noexcept {
-    std::size_t kept = 0;
-    for (std::size_t i = 0; i < size_; ++i) {
-        auto* offer = offers_[i];
+    const auto pending = active();
+    size_ = 0;
+    for (auto* offer : pending) {
         if (offer->constrain(name, value, open)) {
-            offers_[kept++] = offer;
+            offers_[size_++] = offer;
         }
     }
-    size_ = kept;
-    return kept != 0;
+    return size_ != 0;
 }
 
 void media_candidates::resume(std::span<media_offer> offers, std::string_view item, std::string_view& suffix) noexcept {
@@ -1115,13 +1113,13 @@ void http_accumulate_media_type_acceptance(std::string_view accept, std::span<me
             if (prefix.quality_ >= 0) {
                 parameters.quality_ = prefix.quality_;
             }
-            for (auto* offer : std::span(candidates.offers_).first(candidates.size_)) {
+            for (auto* offer : candidates.active()) {
                 offer->partial_.specificity_ = -1;
             }
         } else {
             const auto split = split_http_field_parameters(item);
             suffix = split.suffix_;
-            if (!http_parse_media_type_token(split.token_, media_token_use::received_accept, range)) {
+            if (!http_parse_media_type_token(split.token_, http_media_type_use::received_accept, range)) {
                 return true;
             }
             specificity = range.type_ == "*" ? 0 : (range.subtype_ == "*" ? 1 : 2);
@@ -1135,11 +1133,11 @@ void http_accumulate_media_type_acceptance(std::string_view accept, std::span<me
                 candidates.offers_[candidates.size_++] = &offer;
             }
         }
-        if (candidates.size_ == 0 || !parameters.parse(suffix, range, parameter_role::range, &candidates)) {
+        if (candidates.size_ == 0 || !parameters.parse(suffix, range, http_media_type_use::received_accept, &candidates)) {
             return true;
         }
         const auto quality = parameters.quality_.value_or(1000);
-        for (auto* offer : std::span(candidates.offers_).first(candidates.size_)) {
+        for (auto* offer : candidates.active()) {
             if (quoted) {
                 offer->partial_.specificity_ = specificity;
                 offer->partial_.count_ = static_cast<std::uint8_t>(parameters.size_);
@@ -1175,38 +1173,34 @@ std::string_view registered_charset_token(std::string_view value) noexcept {
 bool valid_http_media_type(std::string_view value, http_media_type_use use, std::string_view enclosing_boundary) noexcept {
     const auto [token, suffix] = split_http_field_parameters(value);
     http_media_type_parts parts;
-    const bool accept = use == http_media_type_use::generated_accept;
-    if (!http_parse_media_type_token(token, accept ? media_token_use::range : media_token_use::concrete, parts)) {
+    if (!http_parse_media_type_token(token, use, parts)) {
         return false;
     }
     // RFC 9110 §8.3.3: the boundary identifies the parts of an actual
     // representation, not a media type advertised in Accept-Patch.
-    const bool representation = use == http_media_type_use::content_type || use == http_media_type_use::generated_content_type;
+    const bool representation = is_representation(use);
     if (representation && http_ascii_equals_ignore_case(parts.type_, "multipart")) {
         const auto boundary = multipart_boundary_from_parameters(suffix, parts.subtype_);
         return boundary && (enclosing_boundary.empty() || !boundary->value().starts_with(enclosing_boundary));
     }
     http_media_type_parameters::storage_type storage;
     http_media_type_parameters parameters{&storage};
-    if (use == http_media_type_use::syntax) {
-        return parameters.parse(suffix, parts);
-    }
-    const auto role = accept                       ? parameter_role::generated_range
-        : use == http_media_type_use::content_type ? parameter_role::checked_media_type
-                                                   : parameter_role::generated_media_type;
-    if ((accept || use == http_media_type_use::generated_accept_patch) && !suffix.empty() && http_ascii_equals_ignore_case(parts.type_, "multipart")) {
+    if ((use == http_media_type_use::generated_accept || use == http_media_type_use::generated_accept_patch) && !suffix.empty() && http_ascii_equals_ignore_case(parts.type_, "multipart")) {
         // Advertisements constrain only the parameters they actually supply.
         multipart_requirements constraints(parts.subtype_);
-        return parameters.parse(suffix, parts, role, nullptr, &constraints);
+        return parameters.parse(suffix, parts, use, nullptr, &constraints);
     }
-    if (!parameters.parse(suffix, parts, role)) {
-        return false;
+    const bool parsed = parameters.parse(suffix, parts, use);
+    if (!parsed || use == http_media_type_use::syntax) {
+        return parsed;
     }
-    if (use != http_media_type_use::content_type && http_ascii_equals_ignore_case(parts.type_, "text")) {
-        const auto delsp = parameters.value_for("delsp");
+    if (http_ascii_equals_ignore_case(parts.type_, "text")) {
+        const auto delsp = use == http_media_type_use::content_type ? std::string_view{} : parameters.value_for("delsp");
         if (!delsp.empty()) {
             return valid_generated_delsp(parts, parameters.value_for("format"), delsp, use);
         }
+        // RFC 7763 §2: Markdown has no default charset.
+        return !representation || !http_ascii_equals_ignore_case(parts.subtype_, "markdown") || !parameters.value_for("charset").empty();
     }
     if (parts.equals("message", "external-body")) {
         return valid_external_body([&parameters](std::string_view key) noexcept {
@@ -1218,8 +1212,7 @@ bool valid_http_media_type(std::string_view value, http_media_type_use use, std:
         const auto total = parameters.value_for("total");
         return representation ? !parameters.value_for("id").empty() && valid_http_fragment_numbers(number, total) : valid_fragment_range(number, total);
     }
-    // RFC 7763 §2: Markdown has no default charset.
-    return !representation || !parts.equals("text", "markdown") || !parameters.value_for("charset").empty();
+    return true;
 }
 
 // RFC 10008 §3: the SF item contains only the media range; its
@@ -1229,7 +1222,7 @@ bool valid_generated_accept_query(std::string_view value) noexcept {
     do {
         http_sf_value item;
         http_media_type_parts range;
-        if (!parser.item(item) || !http_parse_media_type_token(item.borrowed_, media_token_use::range, range)) {
+        if (!parser.item(item) || !http_parse_media_type_token(item.borrowed_, http_media_type_use::generated_accept, range)) {
             return false;
         }
         if (range.equals("message", "external-body")) {
@@ -1259,7 +1252,7 @@ bool valid_generated_accept_query(std::string_view value) noexcept {
             } else if (key == "delsp") {
                 delsp = argument;
             }
-            return valid_registered_parameter(range, key, argument, parameter_role::generated_range);
+            return valid_registered_parameter(range, key, argument, http_media_type_use::generated_accept);
         };
         if (!parser.parameters(valid_parameter) || !valid_generated_delsp(range, format, delsp, http_media_type_use::generated_accept) ||
             (range.equals("message", "partial") && !valid_fragment_range(number, total)) || !parser.finish_member()) {
@@ -1393,8 +1386,7 @@ std::optional<http_media_range> parse_http_media_range(borrowed_text value) noex
     detail::http_media_type_parts parts;
     detail::http_media_type_parameters::storage_type storage;
     detail::http_media_type_parameters parameters{&storage};
-    const auto [token, suffix] = detail::split_http_field_parameters(value.view());
-    if (!detail::http_parse_media_type_token(token, detail::media_token_use::range, parts) || !parameters.parse(suffix, parts, detail::parameter_role::range)) {
+    if (!detail::http_parse_media_type(value, parts, parameters, detail::http_media_type_use::range_syntax)) {
         return std::nullopt;
     }
     return http_media_range{parts.type_, parts.subtype_, parameters.quality_.value_or(1000), parameters.size_};
