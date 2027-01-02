@@ -186,10 +186,10 @@ TEST(Ruvia, crypto_asymmetric_sign_verify_and_key_confusion_matrix) {
         std::string tmsg(msg), tsig(sig);
         tmsg[0] ^= 0x01;
         tsig.back() = static_cast<char>(static_cast<unsigned char>(tsig.back()) ^ 0x01U);
-        EXPECT_EQ(ruvia::verify_asymmetric(alg, k1->pub_, as_bytes(tmsg), as_bytes(sig)).error(), asymmetric_crypto_error::verification_failed);
-        EXPECT_EQ(ruvia::verify_asymmetric(alg, k1->pub_, as_bytes(msg), as_bytes(tsig)).error(), asymmetric_crypto_error::verification_failed);
-        EXPECT_EQ(ruvia::verify_asymmetric(alg, k2->pub_, as_bytes(msg), as_bytes(sig)).error(), asymmetric_crypto_error::verification_failed);
-        EXPECT_EQ(ruvia::verify_asymmetric(alg, k1->pub_, as_bytes(msg), ruvia::byte_view{}).error(), asymmetric_crypto_error::invalid_signature);
+        EXPECT_EQ(ruvia::verify_asymmetric(alg, k1->pub_, as_bytes(tmsg), as_bytes(sig)), tl::unexpected(asymmetric_crypto_error::verification_failed));
+        EXPECT_EQ(ruvia::verify_asymmetric(alg, k1->pub_, as_bytes(msg), as_bytes(tsig)), tl::unexpected(asymmetric_crypto_error::verification_failed));
+        EXPECT_EQ(ruvia::verify_asymmetric(alg, k2->pub_, as_bytes(msg), as_bytes(sig)), tl::unexpected(asymmetric_crypto_error::verification_failed));
+        EXPECT_EQ(ruvia::verify_asymmetric(alg, k1->pub_, as_bytes(msg), ruvia::byte_view{}), tl::unexpected(asymmetric_crypto_error::invalid_signature));
     }
 
     // Cross-algorithm, P-384, weak 1024-bit RSA, and malformed PEM rejection.

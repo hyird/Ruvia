@@ -756,7 +756,7 @@ TEST(Ruvia, http2_request_path_non_http_and_target_policy_rules) {
     // 1. A non-HTTP(S) scheme allows an empty path component, not a relative path.
     {
         http2_pair peers;
-        EXPECT_EQ(peers.client_.submit_request_head({.scheme_ = "custom", .authority_ = "example.test", .target_ = "relative"}).error(), ruvia::http_submit_status::invalid_message);
+        EXPECT_EQ(peers.client_.submit_request_head({.scheme_ = "custom", .authority_ = "example.test", .target_ = "relative"}), tl::unexpected(ruvia::http_submit_status::invalid_message));
         (void)peers.send_request({.scheme_ = "custom", .authority_ = "example.test", .target_ = "?q=value"});
         const auto query_head = take_request_head(peers.server_);
         ASSERT_TRUE(query_head);
@@ -769,7 +769,7 @@ TEST(Ruvia, http2_request_path_non_http_and_target_policy_rules) {
         (void)peers.send_request({.method_ = "CONNECT", .protocol_ = "example", .scheme_ = "custom", .authority_ = "example.test", .target_ = ""});
         const auto ext = take_request_head(peers.server_);
         ASSERT_TRUE(ext && ext->snapshot().connect_pending_ && ext->request_view().path_.empty());
-        EXPECT_EQ(peers.client_.submit_request_head({.method_ = "CONNECT", .protocol_ = "connect-udp", .scheme_ = "custom", .authority_ = "example.test", .target_ = "?h=host&p=53"}).error(), ruvia::http_submit_status::invalid_message);
+        EXPECT_EQ(peers.client_.submit_request_head({.method_ = "CONNECT", .protocol_ = "connect-udp", .scheme_ = "custom", .authority_ = "example.test", .target_ = "?h=host&p=53"}), tl::unexpected(ruvia::http_submit_status::invalid_message));
     }
     for (const auto& [proto, scheme, path] : std::array<std::tuple<std::string_view, std::string_view, std::optional<std::string_view>>, 4>{{{"example", "custom", std::nullopt}, {"example", "https", ""}, {"websocket", "custom", ""}, {"connect-ip", "custom", "?target=*"}}}) {
         auto server = server_without_preface();
@@ -812,7 +812,7 @@ TEST(Ruvia, http2_request_path_non_http_and_target_policy_rules) {
     for (const std::string_view bad : {"relative", "/a b", "/a#frag", "/%00", "/\x80", "/\xE2\x82"}) {
         EXPECT_FALSE(feed_req(policy::proxy_preserve_utf8, "GET", "https", bad).has_value()) << bad;
     }
-    EXPECT_EQ(ruvia::http2_connection::client().submit_request_head({.authority_ = "example.test", .target_ = utf8_path}).error(), ruvia::http_submit_status::invalid_message);
+    EXPECT_EQ(ruvia::http2_connection::client().submit_request_head({.authority_ = "example.test", .target_ = utf8_path}), tl::unexpected(ruvia::http_submit_status::invalid_message));
     EXPECT_TRUE(ruvia::http2_connection::client({.settings_ = {.request_target_policy_ = policy::proxy_preserve_utf8}}).submit_request_head({.authority_ = "example.test", .target_ = utf8_path}).has_value());
     EXPECT_THROW((void)ruvia::http2_connection::server({.settings_ = {.request_target_policy_ = static_cast<policy>(99)}}), std::invalid_argument);
     EXPECT_THROW((void)ruvia::http2_connection::client({.settings_ = {.request_target_policy_ = static_cast<policy>(99)}}), std::invalid_argument);

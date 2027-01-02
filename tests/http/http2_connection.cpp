@@ -63,11 +63,11 @@ TEST(Ruvia, http2_public_request_submission_refused_stream_and_status_contracts)
     // 1. Exclusive submit_request_head success/error outcomes.
     {
         auto client = ruvia::http2_connection::client();
-        EXPECT_EQ(client.submit_request_head({.method_ = "", .authority_ = "example.test"}).error(), ruvia::http_submit_status::invalid_message);
-        EXPECT_EQ(client.submit_request_head({.method_ = "CONNECT", .protocol_ = "websocket", .authority_ = "example.test"}).error(), ruvia::http_submit_status::peer_capability_unavailable);
+        EXPECT_EQ(client.submit_request_head({.method_ = "", .authority_ = "example.test"}), tl::unexpected(ruvia::http_submit_status::invalid_message));
+        EXPECT_EQ(client.submit_request_head({.method_ = "CONNECT", .protocol_ = "websocket", .authority_ = "example.test"}), tl::unexpected(ruvia::http_submit_status::peer_capability_unavailable));
         EXPECT_EQ(client.submit_request_head({.authority_ = "example.test"}).value(), 1U);
         EXPECT_EQ(client.submit_request_head({.method_ = "CONNECT", .authority_ = "example.test:443"}).value(), 3U);
-        EXPECT_EQ(ruvia::http2_connection::server().submit_request_head({.authority_ = "example.test"}).error(), ruvia::http_submit_status::invalid_state);
+        EXPECT_EQ(ruvia::http2_connection::server().submit_request_head({.authority_ = "example.test"}), tl::unexpected(ruvia::http_submit_status::invalid_state));
     }
     // 2. RFC 9113 §8.7: REFUSED_STREAM before response -> unprocessed; after response -> stream_closed.
     {
@@ -894,7 +894,7 @@ TEST(Ruvia, http2_public_header_list_budgets_and_field_count_limits) {
         http2_pair peers;
         std::vector<ruvia::http_header_view> fields{{"cookie", "a=1"}, {"cookie", "b=2"}};
         fields.resize(fields.size() + ruvia::max_http_header_fields - 1, {"x-note", "value"});
-        EXPECT_EQ(peers.client_.submit_request_head({.authority_ = "example.test", .headers_ = fields}).error(), ruvia::http_submit_status::invalid_message);
+        EXPECT_EQ(peers.client_.submit_request_head({.authority_ = "example.test", .headers_ = fields}), tl::unexpected(ruvia::http_submit_status::invalid_message));
         fields.pop_back();
         const auto id = peers.send_request({.authority_ = "example.test", .headers_ = fields});
         const auto req_log = drain_log(peers.server_);

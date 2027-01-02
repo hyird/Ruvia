@@ -313,7 +313,7 @@ TEST(Ruvia, http2_push_lifecycle_cancellation_batch_reset_and_disabled_peer) {
         http2_pair disabled({.enable_push_ = false});
         const auto pid = disabled.send_request();
         drain_events(disabled.server_);
-        EXPECT_EQ(disabled.server_.submit_push_request(pid, {.authority_ = "example.test"}).error(), ruvia::http_submit_status::peer_capability_unavailable);
+        EXPECT_EQ(disabled.server_.submit_push_request(pid, {.authority_ = "example.test"}), tl::unexpected(ruvia::http_submit_status::peer_capability_unavailable));
     }
     {
         http2_pair peers({.enable_push_ = true});
@@ -598,7 +598,7 @@ TEST(Ruvia, http2_push_rejects_incomplete_connect_and_discards_after_goaway) {
     {
         http2_pair peers({.enable_push_ = true});
         ASSERT_EQ(feed_wire(peers.server_, make_frame(ruvia::http2_frame_type::headers, flag_end_stream, 1, request_block("GET", "/incomplete"))), ruvia::http2_feed_status::accepted);
-        EXPECT_EQ(peers.server_.submit_push_request(1, {.authority_ = "example.test", .target_ = "/a"}).error(), ruvia::http_submit_status::invalid_state);
+        EXPECT_EQ(peers.server_.submit_push_request(1, {.authority_ = "example.test", .target_ = "/a"}), tl::unexpected(ruvia::http_submit_status::invalid_state));
         ASSERT_EQ(feed_wire(peers.server_, make_frame(ruvia::http2_frame_type::continuation, flag_end_headers, 1)), ruvia::http2_feed_status::accepted);
         drain_events(peers.server_);
     }
@@ -993,7 +993,7 @@ TEST(Ruvia, http2_cleartext_preface_frame_header_and_advertisement_codecs) {
     const auto orig = ruvia::encode_http2_origin_frame(origins, pbytes);
     ASSERT_TRUE(orig && orig->size() == pbytes + ruvia::http2_frame_header_bytes);
     EXPECT_EQ(ruvia::decode_http_origin_advertisement(std::span(*orig).subspan(ruvia::http2_frame_header_bytes))->origins_.size(), 2U);
-    EXPECT_EQ(ruvia::encode_http2_origin_frame(origins, pbytes - 1).error(), ruvia::http_connection_advertisement_error::limit);
+    EXPECT_EQ(ruvia::encode_http2_origin_frame(origins, pbytes - 1), tl::unexpected(ruvia::http_connection_advertisement_error::limit));
     EXPECT_EQ(ruvia::encode_http2_origin_frame(std::span<const std::string_view>{}, 0)->size(), ruvia::http2_frame_header_bytes);
     EXPECT_FALSE(ruvia::encode_http2_origin_frame(std::array<std::string_view, 1>{"https://example.test/path"}).has_value());
     const std::array<std::byte, 5> bad_orig{std::byte{0}, std::byte{3}, std::byte{'b'}, std::byte{'a'}, std::byte{'d'}};
@@ -1002,12 +1002,12 @@ TEST(Ruvia, http2_cleartext_preface_frame_header_and_advertisement_codecs) {
 
     std::string big_alt = R"(h3=":443"; ext=)";
     big_alt.resize(ruvia::http2_max_frame_size - 1, 'a');
-    EXPECT_EQ(ruvia::encode_http2_alternative_service_frame(1, "", big_alt, ruvia::http2_max_frame_size).error(), ruvia::http_connection_advertisement_error::limit);
+    EXPECT_EQ(ruvia::encode_http2_alternative_service_frame(1, "", big_alt, ruvia::http2_max_frame_size), tl::unexpected(ruvia::http_connection_advertisement_error::limit));
     const auto alt = ruvia::encode_http2_alternative_service_frame(0, "https://[::1]:8443", R"(h3=":443"; ma=60)", 37);
     ASSERT_TRUE(alt.has_value());
     const auto adec = ruvia::decode_http2_alternative_service(0, std::span(*alt).subspan(ruvia::http2_frame_header_bytes));
     EXPECT_TRUE(adec && adec->origin_ == "https://[::1]:8443" && adec->field_value_ == R"(h3=":443"; ma=60)");
-    EXPECT_EQ(ruvia::encode_http2_alternative_service_frame(0, "https://[::1]:8443", R"(h3=":443"; ma=60)", 35).error(), ruvia::http_connection_advertisement_error::limit);
+    EXPECT_EQ(ruvia::encode_http2_alternative_service_frame(0, "https://[::1]:8443", R"(h3=":443"; ma=60)", 35), tl::unexpected(ruvia::http_connection_advertisement_error::limit));
     EXPECT_FALSE(ruvia::encode_http2_alternative_service_frame(1, "https://example.test", "clear").has_value());
     EXPECT_FALSE(ruvia::decode_http2_alternative_service(1, std::span(*alt).subspan(ruvia::http2_frame_header_bytes)).has_value());
     EXPECT_FALSE(ruvia::encode_http2_alternative_service_frame(0, "", "clear").has_value());

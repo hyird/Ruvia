@@ -791,7 +791,7 @@ TEST(Ruvia, http3_websocket_bootstrap_rejects_bare_fin_reset_stop_or_an_answered
             r.status(ruvia::http_status::forbidden);
             ASSERT_TRUE(submit_buffered_response(peers.server_, 0, r));
         }
-        EXPECT_EQ(peers.server_.validate_websocket_handshake(0, req).error(), ruvia::websocket_handshake_error::invalid_request);
+        EXPECT_EQ(peers.server_.validate_websocket_handshake(0, req), tl::unexpected(ruvia::websocket_handshake_error::invalid_request));
         EXPECT_TRUE(rejected_with(peers.server_.submit_websocket_handshake(0, req, val), cause == cause_t::send_stop || cause == cause_t::send_stop_before_head ? ruvia::http_response_head_error::closed : ruvia::http_response_head_error::invalid_state));
     }
 }
