@@ -70,7 +70,10 @@ TEST(Ruvia, websocket_session_runs_over_caller_owned_tcp_sockets) {
                 if (!msg) {
                     throw std::runtime_error("WebSocket message expected");
                 }
-                check_client(co_await ws.send_borrowed(std::move(*msg)));
+                auto close = sess.close();
+                auto echo = ws.send_borrowed(std::move(*msg));
+                EXPECT_THROW((void)co_await std::move(close), std::logic_error);
+                check_client(co_await std::move(echo));
             }
             EXPECT_FALSE(unwrap_client(co_await ws.read()));
             EXPECT_TRUE(ws.peer_close_code() == ruvia::websocket_close_status::normal_closure && ws.peer_close_reason() == reason);

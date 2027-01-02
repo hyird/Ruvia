@@ -779,6 +779,17 @@ task<tl::expected<void, std::error_code>> websocket_runtime_core::write_owned(we
 
 task<tl::expected<void, std::error_code>> websocket_runtime_core::close(websocket_close_code code, std::string reason, operation_options operation) {
     require_current_worker();
+    // Both the session owner and the facade may initiate the handshake.
+    // A running read can handle the peer Close, but a borrowed send pins
+    // its input even before it starts. Exclude it through any reader handoff.
+    std::optional<lane_lease> facade_write;
+    std::optional<lane_lease> borrowed_send;
+    std::optional<lane_lease> facade_read;
+    if (facade_) {
+        facade_write.emplace(facade_->lane_.claim_write("websocket close cannot overlap an output operation"));
+        borrowed_send.emplace(acquire_lane(facade_->message_send_active_, "websocket close cannot overlap a message send"));
+        facade_read.emplace(facade_->lane_.try_claim_read());
+    }
     std::optional<interrupt_reason> interrupted;
     std::optional<std::error_code> io_error;
     bool handshake_timed_out = false;

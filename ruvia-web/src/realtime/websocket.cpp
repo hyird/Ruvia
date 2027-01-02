@@ -94,19 +94,6 @@ ruvia::task<tl::expected<void, std::error_code>> write_websocket_message(ruvia::
     co_return co_await state.core_.write(message.opcode(), message.text(), compress, ruvia::detail::websocket_write_extent::message, std::move(operation));
 }
 
-ruvia::task<tl::expected<void, std::error_code>> close_websocket_with_reason(ruvia::detail::websocket_runtime_core& core, ruvia::websocket_close_code code, std::string reason, ruvia::operation_options operation, ruvia::detail::duplex_byte_lane& lane, const bool& message_send_active) {
-    // The write lane also excludes another close.
-    auto write_lease = lane.claim_write("websocket close cannot overlap an output operation");
-    if (message_send_active) {
-        throw std::logic_error("websocket close cannot overlap a message send");
-    }
-    // A pending read observes the peer Close itself; otherwise close reads,
-    // and holds the read lane while it does.
-    const auto read_lease = lane.try_claim_read();
-    static_cast<void>(read_lease);
-    co_return co_await core.close(code, std::move(reason), std::move(operation));
-}
-
 }  // namespace
 
 namespace ruvia {
@@ -241,7 +228,7 @@ task<tl::expected<void, std::error_code>> detail::websocket_state::send(websocke
 
 task<tl::expected<void, std::error_code>> detail::websocket_state::close(websocket_close_options options, operation_options operation) & {
     require_active();
-    return lane_.attach(close_websocket_with_reason(core_, options.code_, std::string(options.reason_.view()), std::move(operation), lane_, message_send_active_));
+    return lane_.attach(core_.close(options.code_, std::string(options.reason_.view()), std::move(operation)));
 }
 
 void detail::websocket_state::abort() & noexcept {
