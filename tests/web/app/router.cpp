@@ -1045,7 +1045,10 @@ ruvia::task<void> run_rejections_and_ignored_upgrade(asio::io_context& io, const
 }  // namespace public_router_test
 
 namespace standalone_router_test {
-RUVIA_MODEL(patch_item_input, RUVIA_REQUIRED_FIELD(title, std::string, RUVIA_MIN_CHARS(2, "title requires at least 2 codepoints"), RUVIA_MAX_BYTES(32, "title exceeds byte ceiling")), RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<std::string>));
+RUVIA_MODEL(patch_item_input, ruvia::validated, RUVIA_REQUIRED_FIELD(title, std::string), RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<std::string>));
+void validate(const patch_item_input& m, ruvia::validator& v) {
+    v.field<"title">(m).min_chars(2, "title requires at least 2 codepoints").max_bytes(32, "title exceeds byte ceiling");
+}
 class public_surface_controller final {
 public:
     ruvia::task<ruvia::http_response> ping(ruvia::buffered_context&) {
@@ -1086,7 +1089,10 @@ ruvia::task<std::string> check_controller_on_router(ruvia::http_client* client) 
 }  // namespace standalone_router_test
 
 namespace route_group_contract_test {
-RUVIA_MODEL(group_order_input, RUVIA_REQUIRED_FIELD(sku, std::string, RUVIA_MIN_CHARS(2, "sku requires at least 2 characters")), RUVIA_REQUIRED_FIELD(quantity, std::int32_t));
+RUVIA_MODEL(group_order_input, ruvia::validated, RUVIA_REQUIRED_FIELD(sku, std::string), RUVIA_REQUIRED_FIELD(quantity, std::int32_t));
+void validate(const group_order_input& m, ruvia::validator& v) {
+    v.field<"sku">(m).min_chars(2, "sku requires at least 2 characters");
+}
 RUVIA_MODEL(group_other_model, RUVIA_REQUIRED_FIELD(tag, std::string));
 
 ruvia::task<ruvia::http_response> handle_order(ruvia::buffered_context&, const group_order_input& in) {

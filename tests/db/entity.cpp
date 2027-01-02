@@ -149,20 +149,34 @@ static_assert(ruvia::valid_http_handler_return<data_response<account_rows>>);
 #ifdef RUVIA_ENABLE_REDIS
 RUVIA_MODEL(
     unified_profile_model,
+    ruvia::validated,
     RUVIA_DB_TABLE("unified_profiles"),
     RUVIA_REDIS_PREFIX("unified:profile:"),
-    RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK, RUVIA_MIN(1, "id must be positive")),
-    RUVIA_REQUIRED_FIELD(handle, std::string, RUVIA_NOT_EMPTY("handle required"), RUVIA_MAX_CHARS(32, "handle too long")),
-    RUVIA_OPTIONAL_FIELD(email, std::string, RUVIA_NULLABLE, RUVIA_EMAIL("invalid email")),
-    RUVIA_REQUIRED_FIELD(score, std::int32_t, RUVIA_MIN(0, "score non-negative"), RUVIA_MAX(100, "score capped")),
+    RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_PK),
+    RUVIA_REQUIRED_FIELD(handle, std::string),
+    RUVIA_OPTIONAL_FIELD(email, std::string, RUVIA_NULLABLE),
+    RUVIA_REQUIRED_FIELD(score, std::int32_t),
     RUVIA_REQUIRED_FIELD(tier, account_tier),
     RUVIA_OPTIONAL_FIELD(revision, std::int64_t, RUVIA_READ_ONLY));
+void validate(const unified_profile_model& m, ruvia::validator& v) {
+    v.field<"id">(m).min(1, "id must be positive");
+    v.field<"handle">(m).not_empty("handle required").max_chars(32, "handle too long");
+    v.field<"email">(m).email("invalid email");
+    v.field<"score">(m).min(0, "score non-negative").max(100, "score capped");
+}
+
 RUVIA_MODEL(
     unified_profile_patch,
-    RUVIA_OPTIONAL_FIELD(handle, std::string, RUVIA_NOT_EMPTY("handle required")),
-    RUVIA_OPTIONAL_FIELD(email, std::string, RUVIA_NULLABLE, RUVIA_EMAIL("invalid email")),
-    RUVIA_OPTIONAL_FIELD(score, std::int32_t, RUVIA_MIN(0, "score non-negative"), RUVIA_MAX(100, "score capped")),
+    ruvia::validated,
+    RUVIA_OPTIONAL_FIELD(handle, std::string),
+    RUVIA_OPTIONAL_FIELD(email, std::string, RUVIA_NULLABLE),
+    RUVIA_OPTIONAL_FIELD(score, std::int32_t),
     RUVIA_OPTIONAL_FIELD(revision, std::int64_t));
+void validate(const unified_profile_patch& m, ruvia::validator& v) {
+    v.field<"handle">(m).not_empty("handle required");
+    v.field<"email">(m).email("invalid email");
+    v.field<"score">(m).min(0, "score non-negative").max(100, "score capped");
+}
 RUVIA_MODEL(
     unified_profile_public,
     RUVIA_REQUIRED_FIELD(id, std::int64_t),

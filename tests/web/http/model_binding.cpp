@@ -34,15 +34,40 @@ void expect_err(const ruvia::dispatch_response& r, ruvia::http_status_code st, s
 
 RUVIA_MODEL(nested_model_item, RUVIA_REQUIRED_FIELD(id, std::uint32_t), RUVIA_OPTIONAL_FIELD(label, std::string));
 RUVIA_MODEL(nested_model_envelope, RUVIA_REQUIRED_FIELD(primary, nested_model_item), RUVIA_REQUIRED_FIELD(items, ruvia::model_array<nested_model_item>), RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<std::string>));
-RUVIA_MODEL(request_binding_params, RUVIA_REQUIRED_FIELD(id, std::string, RUVIA_MIN_BYTES(2, "id short")));
-RUVIA_MODEL(request_binding_body, RUVIA_REQUIRED_FIELD(name, std::string, RUVIA_MIN_BYTES(2, "name short")));
-RUVIA_MODEL(patch_binding_body, RUVIA_REQUIRED_FIELD(token, std::string), RUVIA_OPTIONAL_FIELD(retries, std::uint32_t, RUVIA_DEFAULT_VALUE(0), RUVIA_MIN(1, "pos")), RUVIA_OPTIONAL_FIELD(remark, std::string, RUVIA_NULLABLE, RUVIA_DEFAULT_VALUE("fallback"), RUVIA_MIN_BYTES(2, "short")), RUVIA_OPTIONAL_FIELD(enabled, bool));
+
+RUVIA_MODEL(request_binding_params, ruvia::validated, RUVIA_REQUIRED_FIELD(id, std::string));
+void validate(const request_binding_params& m, ruvia::validator& v) {
+    v.field<"id">(m).min_bytes(2, "id short");
+}
+
+RUVIA_MODEL(request_binding_body, ruvia::validated, RUVIA_REQUIRED_FIELD(name, std::string));
+void validate(const request_binding_body& m, ruvia::validator& v) {
+    v.field<"name">(m).min_bytes(2, "name short");
+}
+
+RUVIA_MODEL(patch_binding_body, ruvia::validated, RUVIA_REQUIRED_FIELD(token, std::string), RUVIA_OPTIONAL_FIELD(retries, std::uint32_t, RUVIA_DEFAULT_VALUE(0)), RUVIA_OPTIONAL_FIELD(remark, std::string, RUVIA_NULLABLE, RUVIA_DEFAULT_VALUE("fallback")), RUVIA_OPTIONAL_FIELD(enabled, bool));
+void validate(const patch_binding_body& m, ruvia::validator& v) {
+    v.field<"retries">(m).min(1, "pos");
+    v.field<"remark">(m).min_bytes(2, "short");
+}
 RUVIA_MODEL(request_binding_out, RUVIA_REQUIRED_FIELD(id, std::string), RUVIA_REQUIRED_FIELD(name, std::string));
 RUVIA_MODEL(dynamic_binding_body, RUVIA_OPTIONAL_FIELD(payload, ruvia::json_value), RUVIA_OPTIONAL_FIELD(object, ruvia::json_object), RUVIA_OPTIONAL_FIELD(numbers, ruvia::model_array<std::uint32_t>));
 RUVIA_MODEL(tags_binding_input, RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<std::string>), RUVIA_OPTIONAL_FIELD(numbers, ruvia::model_array<std::uint32_t>), RUVIA_OPTIONAL_FIELD(items, ruvia::model_array<request_binding_body>));
-RUVIA_MODEL(patch_item_input, RUVIA_REQUIRED_FIELD(title, std::string, RUVIA_MIN_CHARS(2, "min chars"), RUVIA_MAX_BYTES(32, "max bytes")), RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<std::string>));
-RUVIA_MODEL(cookie_prefs_input, RUVIA_REQUIRED_FIELD(theme, std::string, RUVIA_MIN_BYTES(2, "theme short")), RUVIA_OPTIONAL_FIELD(flags, ruvia::model_array<std::string>));
-RUVIA_MODEL(header_only_input, RUVIA_REQUIRED_FIELD_NAME("x-api-client", client, std::string, RUVIA_ALIAS("X-Api-Client"), RUVIA_MIN_BYTES(2, "client short")));
+
+RUVIA_MODEL(patch_item_input, ruvia::validated, RUVIA_REQUIRED_FIELD(title, std::string), RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<std::string>));
+void validate(const patch_item_input& m, ruvia::validator& v) {
+    v.field<"title">(m).min_chars(2, "min chars").max_bytes(32, "max bytes");
+}
+
+RUVIA_MODEL(cookie_prefs_input, ruvia::validated, RUVIA_REQUIRED_FIELD(theme, std::string), RUVIA_OPTIONAL_FIELD(flags, ruvia::model_array<std::string>));
+void validate(const cookie_prefs_input& m, ruvia::validator& v) {
+    v.field<"theme">(m).min_bytes(2, "theme short");
+}
+
+RUVIA_MODEL(header_only_input, ruvia::validated, RUVIA_REQUIRED_FIELD_NAME("x-api-client", client, std::string, RUVIA_ALIAS("X-Api-Client")));
+void validate(const header_only_input& m, ruvia::validator& v) {
+    v.field<"client">(m).min_bytes(2, "client short");
+}
 RUVIA_MODEL(colliding_header_wire_input, RUVIA_REQUIRED_FIELD_NAME("X-Token", first, std::string), RUVIA_REQUIRED_FIELD_NAME("x-token", second, std::string));
 RUVIA_MODEL(colliding_header_alias_input, RUVIA_REQUIRED_FIELD_NAME("X-Token", first, std::string, RUVIA_ALIAS("X-Api-Key")), RUVIA_REQUIRED_FIELD_NAME("x-api-key", second, std::string));
 RUVIA_MODEL(case_sensitive_names, RUVIA_REQUIRED_FIELD(id, int), RUVIA_REQUIRED_FIELD(ID, int));

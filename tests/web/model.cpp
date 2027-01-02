@@ -29,10 +29,11 @@ RUVIA_ENUM(order_status,
     RUVIA_ENUM_VALUE(order_status::cancelled, "cancelled"));
 
 RUVIA_MODEL(scalar_and_rich_model,
+    ruvia::validated,
     RUVIA_MODEL_NAMING(ruvia::naming_convention::camel_case),
     RUVIA_REQUIRED_FIELD(user_id, ruvia::uuid),
     RUVIA_REQUIRED_FIELD(active_flag, bool),
-    RUVIA_REQUIRED_FIELD(small_count, std::int16_t, RUVIA_GT(0, "must be positive"), RUVIA_LT(1000, "must be < 1000")),
+    RUVIA_REQUIRED_FIELD(small_count, std::int16_t),
     RUVIA_REQUIRED_FIELD(snowflake_id, std::int64_t, RUVIA_STRINGIFY_INT64),
     RUVIA_REQUIRED_FIELD(unit_price, ruvia::decimal),
     RUVIA_OPTIONAL_FIELD(tax_rate, ruvia::decimal, RUVIA_DECIMAL_NUMBER),
@@ -44,12 +45,29 @@ RUVIA_MODEL(scalar_and_rich_model,
     RUVIA_OPTIONAL_FIELD(raw_hex, std::vector<std::byte>, RUVIA_BYTES_HEX),
     RUVIA_OPTIONAL_FIELD(page_size, std::uint32_t, RUVIA_DEFAULT_VALUE(20U)));
 
+void validate(const scalar_and_rich_model& m, ruvia::validator& v) {
+    v.field<"small_count">(m).gt(0, "must be positive").lt(1000, "must be < 1000");
+}
+
 RUVIA_MODEL(string_rules_model,
-    RUVIA_REQUIRED_FIELD(display_name, std::string, RUVIA_ALIAS("legacy_name", "nick"), RUVIA_MIN_CHARS(2, "at least 2 chars"), RUVIA_MAX_CHARS(4, "at most 4 chars"), RUVIA_MAX_BYTES(12, "at most 12 bytes")),
-    RUVIA_OPTIONAL_FIELD(external_ref, std::string, RUVIA_UUID("must be uuid")),
-    RUVIA_OPTIONAL_FIELD(tier, std::string, RUVIA_ONE_OF("invalid tier", "free", "pro")),
-    RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<std::string>, RUVIA_NOT_EMPTY("tags required"), RUVIA_EACH(RUVIA_MIN_BYTES(2, "tag too short"))),
-    RUVIA_OPTIONAL_FIELD(scores, ruvia::model_map<std::int32_t>, RUVIA_NOT_EMPTY("scores required"), RUVIA_EACH(RUVIA_MIN(0, "score must be >= 0"))));
+    ruvia::validated,
+    RUVIA_REQUIRED_FIELD(display_name, std::string, RUVIA_ALIAS("legacy_name", "nick")),
+    RUVIA_OPTIONAL_FIELD(external_ref, std::string),
+    RUVIA_OPTIONAL_FIELD(tier, std::string),
+    RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<std::string>),
+    RUVIA_OPTIONAL_FIELD(scores, ruvia::model_map<std::int32_t>));
+
+void validate(const string_rules_model& m, ruvia::validator& v) {
+    v.field<"display_name">(m).min_chars(2, "at least 2 chars").max_chars(4, "at most 4 chars").max_bytes(12, "at most 12 bytes");
+    v.field<"external_ref">(m).uuid("must be uuid");
+    v.field<"tier">(m).one_of({"free", "pro"}, "invalid tier");
+    v.field<"tags">(m).not_empty("tags required").each([](auto& item) {
+        item.min_bytes(2, "tag too short");
+    });
+    v.field<"scores">(m).not_empty("scores required").each([](auto& item) {
+        item.min(0, "score must be >= 0");
+    });
+}
 
 RUVIA_MODEL(uniform_accessor_model,
     RUVIA_REQUIRED_FIELD(id, std::int64_t, RUVIA_READ_ONLY),
@@ -61,41 +79,60 @@ RUVIA_MODEL(uniform_accessor_patch,
     RUVIA_OPTIONAL_FIELD(note, std::string, RUVIA_NULLABLE),
     RUVIA_OPTIONAL_FIELD(count, std::uint32_t));
 
-struct validate_range_order_fn final {
-    void operator()(const auto& m, auto& v) const {
-        if (m.template has_value<"min_val">() && m.template has_value<"max_val">() && m.template get<"min_val">() > m.template get<"max_val">()) {
-            v.add("max_val", "invalid_range", "max_val must be >= min_val");
-        }
-    }
-};
-inline constexpr validate_range_order_fn validate_range_order{};
-
 RUVIA_MODEL(range_filter_model,
-    RUVIA_MODEL_VALIDATE(validate_range_order),
+    ruvia::validated,
     RUVIA_REQUIRED_FIELD(min_val, std::int32_t),
     RUVIA_REQUIRED_FIELD(max_val, std::int32_t));
 
-RUVIA_MODEL(card_payment,
-    RUVIA_REQUIRED_FIELD(last4, std::string, RUVIA_MIN_BYTES(4, "4 digits"), RUVIA_MAX_BYTES(4, "4 digits")),
-    RUVIA_REQUIRED_FIELD(amount, std::int64_t, RUVIA_GT(0, "positive")));
+void validate(const range_filter_model& m, ruvia::validator& v) {
+    if (m.get<"min_val">() > m.get<"max_val">()) {
+        v.field<"max_val">(m).error("invalid_range", "max_val must be >= min_val");
+    }
+}
 
-RUVIA_MODEL(bank_payment, RUVIA_REQUIRED_FIELD(iban, std::string, RUVIA_NOT_EMPTY("iban required")));
+RUVIA_MODEL(card_payment,
+    ruvia::validated,
+    RUVIA_REQUIRED_FIELD(last4, std::string),
+    RUVIA_REQUIRED_FIELD(amount, std::int64_t));
+
+void validate(const card_payment& m, ruvia::validator& v) {
+    v.field<"last4">(m).min_bytes(4, "4 digits").max_bytes(4, "4 digits");
+    v.field<"amount">(m).gt(0, "positive");
+}
+
+RUVIA_MODEL(bank_payment, ruvia::validated, RUVIA_REQUIRED_FIELD(iban, std::string));
+
+void validate(const bank_payment& m, ruvia::validator& v) {
+    v.field<"iban">(m).not_empty("iban required");
+}
 
 using payment_method = ruvia::tagged_variant<"kind", ruvia::tagged_case<"card", card_payment>, ruvia::tagged_case<"bank", bank_payment>>;
 
-RUVIA_MODEL(nested_child, RUVIA_REQUIRED_FIELD(age, std::int32_t, RUVIA_MIN(18, "adult only")));
+RUVIA_MODEL(nested_child, ruvia::validated, RUVIA_REQUIRED_FIELD(age, std::int32_t));
+
+void validate(const nested_child& m, ruvia::validator& v) {
+    v.field<"age">(m).min(18, "adult only");
+}
 RUVIA_MODEL(nested_parent, RUVIA_REQUIRED_FIELD(children, ruvia::model_array<nested_child>), RUVIA_OPTIONAL_FIELD(by_key, ruvia::model_map<nested_child>));
 RUVIA_MODEL(form_array_model, RUVIA_REQUIRED_FIELD(id, ruvia::model_array<std::int32_t>), RUVIA_OPTIONAL_FIELD(tag, ruvia::model_array<std::string>));
 RUVIA_MODEL(uuid_text_model, RUVIA_REQUIRED_FIELD(value, ruvia::uuid));
 RUVIA_MODEL(timestamp_model, RUVIA_REQUIRED_FIELD(at, ruvia::utc_microseconds));
-RUVIA_MODEL(large_unsigned_bound_model, RUVIA_REQUIRED_FIELD(token, std::uint64_t, RUVIA_MIN(10, "must be >= 10")));
+RUVIA_MODEL(large_unsigned_bound_model, ruvia::validated, RUVIA_REQUIRED_FIELD(token, std::uint64_t));
+
+void validate(const large_unsigned_bound_model& m, ruvia::validator& v) {
+    v.field<"token">(m).min(10, "must be >= 10");
+}
 RUVIA_MODEL(form_security_model, RUVIA_REQUIRED_FIELD(title, std::string), RUVIA_OPTIONAL_FIELD(a, ruvia::model_array<std::string>));
 
-RUVIA_MODEL(enabled_flags_model,
-    RUVIA_REQUIRED_FIELD(flags, ruvia::model_array<bool>, RUVIA_MIN(char{2}, "at least two flags"),
-        RUVIA_EACH(RUVIA_CUSTOM([](bool enabled) {
+RUVIA_MODEL(enabled_flags_model, ruvia::validated, RUVIA_REQUIRED_FIELD(flags, ruvia::model_array<bool>));
+
+void validate(const enabled_flags_model& m, ruvia::validator& v) {
+    v.field<"flags">(m).min(char{2}, "at least two flags").each([](auto& item) {
+        item.custom([](bool enabled) {
             return enabled;
-        }, "flag must be enabled"))));
+        }, "flag must be enabled");
+    });
+}
 
 RUVIA_MODEL(named_tag_entry,
     RUVIA_REQUIRED_FIELD_NAME("kind", record_kind, std::string),
@@ -120,14 +157,21 @@ RUVIA_MODEL(nested_tag_leaf, RUVIA_REQUIRED_FIELD(value, std::int64_t));
 using nested_tag_variant = ruvia::tagged_variant<"kind", ruvia::tagged_case<"branch", nested_tag_branch>, ruvia::tagged_case<"leaf", nested_tag_leaf>>;
 struct nested_tag_node final : ruvia::model_base<nested_tag_node, RUVIA_REQUIRED_FIELD(payload, nested_tag_variant)> {};
 
-using short_tags_rule = ruvia::each_rule<ruvia::min_bytes_rule<2, "tag too short">>;
 [[nodiscard]] constexpr std::uint32_t default_page_size() noexcept {
     return 20U;
 }
 struct signup_form final : ruvia::model_base<signup_form,
-                               ruvia::required_field<"email", std::string, ruvia::field_wire_name<"emailAddress">, ruvia::email_rule<"bad email">>,
-                               ruvia::optional_field<"tags", ruvia::model_array<std::string>, short_tags_rule>,
+                               ruvia::validated,
+                               ruvia::required_field<"email", std::string, ruvia::field_wire_name<"emailAddress">>,
+                               ruvia::optional_field<"tags", ruvia::model_array<std::string>>,
                                ruvia::optional_field<"page", std::uint32_t, ruvia::field_default<default_page_size>>> {};
+
+void validate(const signup_form& m, ruvia::validator& v) {
+    v.field<"email">(m).email("bad email");
+    v.field<"tags">(m).each([](auto& item) {
+        item.min_bytes(2, "tag too short");
+    });
+}
 
 }  // namespace ruvia::test_model_ns
 
@@ -308,25 +352,29 @@ TEST(RuviaHttpModel, utf8_rules_aliases_one_of_cross_field_and_macro_free_valida
     incomplete.set<"min_val">(1);
     EXPECT_THROW((void)ruvia::to_json(incomplete), std::logic_error);
 
-    // Macro-free model_base and direct validator.check produce identical diagnostics.
-    const auto parsed = ruvia::parse_json<signup_form>(R"({"emailAddress":"a@b.co"})").value();
-    EXPECT_EQ(parsed.get<"email">(), "a@b.co");
-    EXPECT_EQ(parsed.get<"page">(), 20U);
+    // Macro-free model_base and direct value validation produce identical diagnostics.
+    auto form = ruvia::parse_json<signup_form>(R"({"emailAddress":"a@b.co"})").value();
+    EXPECT_EQ(form.get<"email">(), "a@b.co");
+    EXPECT_EQ(form.get<"page">(), 20U);
     const auto rejected = ruvia::parse_json<signup_form>(R"({"emailAddress":"a@b"})");
     ASSERT_FALSE(rejected.has_value());
     EXPECT_EQ(rejected.error().issues()[0], ruvia::validation_issue({.field_ = "emailAddress", .code_ = "email", .message_ = "bad email"}));
 
-    signup_form form;
-    form.set<"email">("a@b.co");
     form.ensure<"tags">().emplace_back("ok");
     form.ensure<"tags">().emplace_back("x");
-    ruvia::validator model_checks, direct_checks;
-    ruvia::validate_model(form, model_checks);
-    direct_checks.check(form.try_get<"tags">(), "tags", short_tags_rule{});
+    const auto model_checks = ruvia::validate_model(form);
+    ruvia::validator direct_checks;
+    direct_checks.value(form.try_get<"tags">(), "tags").each([](auto& item) {
+        item.min_bytes(2, "tag too short");
+    });
     EXPECT_EQ(model_checks.issues(), (std::vector{ruvia::validation_issue({.field_ = "tags[1]", .code_ = "too_small", .message_ = "tag too short"})}));
     EXPECT_EQ(direct_checks.issues(), model_checks.issues());
-    EXPECT_FALSE(ruvia::email_rule<"bad email">::accepts(std::string_view("a@b")));
-    EXPECT_TRUE(ruvia::matches_pattern<"^[a-z]+\\d?$">("abc7"));
+    ruvia::validator text_checks;
+    text_checks.value(std::string_view("abc7"), "token").pattern<"^[a-z]+\\d?$">();
+    EXPECT_TRUE(text_checks.ok());
+    text_checks.value(std::string_view("a@b"), "emailAddress").email("bad email");
+    ASSERT_EQ(text_checks.issues().size(), 1U);
+    EXPECT_EQ(text_checks.issues().front(), rejected.error().issues().front());
 }
 
 TEST(RuviaHttpModel, projection_rejects_missing_required_values_and_defaults_unmapped_fields) {

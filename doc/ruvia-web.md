@@ -2727,9 +2727,85 @@ int main() {
 
 源码：[`model_rules.h`](../ruvia-web/include/ruvia/model_rules.h)
 
-`RUVIA_MIN` / `RUVIA_MAX` 不接受字符串；用于非布尔数值、`decimal`、字节向量或模型容器。按 UTF-8 码点限制文本用 `RUVIA_MIN_CHARS` / `RUVIA_MAX_CHARS`，按字节限制文本或二进制用 `RUVIA_MIN_BYTES` / `RUVIA_MAX_BYTES`。`RUVIA_EACH` 只用于模型数组、只读 span 和模型映射。
+**Model 声明数据，`validate` 声明规则，路由声明来源，控制器处理业务。** 以下以 [`POST /websites`](../examples/website) 为例。
 
-`validator` 与 `model_issue_sink` 的 `check` 都先传值再传字段名，规则按值传入：`v.check(name, "name", ruvia::min_chars_rule<2, "too short">{})`。
+```cpp
+// model.h
+#include "ruvia/model_schema.h"
+
+namespace website {
+RUVIA_MODEL(create_input, ruvia::validated,
+    RUVIA_REQUIRED_FIELD(name, std::string),
+    RUVIA_REQUIRED_FIELD(port, int),
+    RUVIA_OPTIONAL_FIELD(description, std::string));
+
+void validate(const create_input&, ruvia::validator&);
+}
+
+// validation.cpp 包含 model.h
+namespace website {
+void validate(const create_input& m, ruvia::validator& v) {
+    v.field<"name">(m).not_empty().max_chars(128);
+    v.field<"port">(m).between(1, 65535);
+    v.field<"description">(m).max_chars(1024);
+}
+}
+```
+
+- `ruvia::validated` 只声明必须校验；没有业务规则时省略，不写空函数。未标记的父模型也会递归校验子模型。不要在字段中声明业务规则。
+- **语言约束**：实例化校验路径时，ADL 必须能用 `const M&`、`ruvia::validator&` 调用返回 `void` 的 `validate`。缺声明、歧义、错误返回、按值复制校验器等编译失败；缺定义通常在链接时报错。字段用源名，拼错或规则与字段类型不符时编译失败。
+- **静态检查约定**：只在模型所在命名空间声明一个精确的非模板重载，禁止附加默认参数、可变参数或宽泛模板。跨翻译单元使用的模型和函数声明放在同一头文件、首次实例化前，所有使用者和实现文件都包含该头；定义只放一个 `.cpp`，或在头文件中 `inline` 定义。ADL 也搜索参数关联的其他命名空间，调用表达式不能证明声明的文件、命名空间或完整函数类型。不要在不同翻译单元通过条件编译改变重载集。
+- `json_body<create_input>` 等绑定自动执行校验。失败按路由设置返回错误，不调用控制器。数据库查询、权限和异步检查放在业务层。
+- 非路由对象用 `auto result = ruvia::validate_model(m);`。`result.ok()` 表示无错误；`result.issues()` 按子模型在前、同层规则调用顺序返回 `field()`、`code()`、`message()`。字段路径使用规范线面名、数组下标与映射键，不使用输入别名。不要直接调用 `validate` 代替递归校验。
+
+`v.field<"字段源名">(m)` 借用字段，`v.value(value, "path")` 可对独立值应用同样的规则。链式对象只在输入和校验器存活期间使用。缺值和 `null` 跳过值规则；`required()` 要求有非空指针指向的值，`not_empty()` 则检查已有值的长度。用 `is_present`、`is_null` 和 `has_value` 区分来源与状态。规则最后一个参数可自定义错误消息。
+
+| 对象 | 规则 |
+|---|---|
+| 数值、`decimal` | `min`、`max`、`between`（含边界）、`gt`、`lt` |
+| 文本 | `not_empty`、`min_chars` / `max_chars`（UTF-8 码点）、`min_bytes` / `max_bytes`、`email()`、`uuid()`、`one_of({"a", "b"})`、`pattern<"^[a-z]+$">()` |
+| 字节向量、数组、只读 span、映射 | `not_empty`、`min` / `max` / `between`（元素数）；字节向量也可用 `min_bytes` / `max_bytes` |
+| 数组、只读 span、映射 | `each([](auto& item) { item.min(1); })`，按原下标或键定位；模型元素自身的校验不需 `each` |
+| 同步业务条件 | `custom(predicate, "消息")`；跨字段用普通 `if`，再用 `.error("code", "消息")` 无条件报告到该字段，或 `v.add("", "code", "消息")` 报告到当前模型 |
+
+#### 业务模块：创建网站
+
+按业务归档七个文件。调用方只引入 `website/controller.h`，在已安装默认数据库的宿主上调用 `host.routes(website::routes)`。将三个 `.cpp` 一起编译链接；不需要服务基类、注册表、仓储包装或独立的路由文件。
+
+| 文件 | 职责 |
+|---|---|
+| [entity.h](../examples/website/entity.h) | 用 `site` 映射 `websites` 表；`name` 为主键，`description` 可为 SQL NULL |
+| [model.h](../examples/website/model.h) | `request_headers`、`create_input`、`create_output` 及输入校验声明 |
+| [validation.cpp](../examples/website/validation.cpp) | 只做同步输入校验；不查库、不做权限判断 |
+| [service.h](../examples/website/service.h) | 声明 `service::create(db_executor, const create_input&)` |
+| [service.cpp](../examples/website/service.cpp) | 构造实体，缺少描述时写 SQL NULL，用 `db.repository<site>().insert` 写入，投影为响应 |
+| [controller.h](../examples/website/controller.h) | 模块唯一公开入口 `void routes(ruvia::routes&)` |
+| [controller.cpp](../examples/website/controller.cpp) | 匿名命名空间中的控制器及路由装配；调用服务，映射 HTTP 状态 |
+
+```cpp
+void website::routes(ruvia::routes& r) {
+    r.post("/websites", &controller::create,
+        ruvia::header_model<request_headers>{},
+        ruvia::json_body<create_input>{});
+}
+```
+
+先绑定必填请求头 `X-Request-ID`，再解析 JSON、检查结构、填默认值并执行 `validate`。失败时框架直接返回校验错误（默认 400），控制器不运行。成功时控制器借用两个强类型参数，直接 `co_await service::create(ruvia::db(c), body)`，返回 201 和仅含 `name`、`port` 的 JSON。服务借用请求模型，不可把冷任务留到请求结束后执行。
+
+唯一性由数据库主键保证，不先查询再插入。此表只有一个唯一约束，因此控制器将 `db_error_kind::unique_violation` 映射到 409，其他数据库错误继续抛出。若表有多个唯一约束，需区分冲突来源。见 [MariaDB / PostgreSQL 运行用例](../tests/db/website.cpp)。
+
+非路由场景，例如从本地配置构造输入：
+
+```cpp
+website::create_input m;
+m.set<"name">("Ruvia").set<"port">(8080);
+auto result = ruvia::validate_model(m);
+if (!result.ok()) {
+    for (const auto& issue : result.issues()) {
+        // 使用 issue.field()、issue.code()、issue.message()。
+    }
+}
+```
 
 <a id="api-model-schema-h"></a>
 
@@ -2738,12 +2814,14 @@ int main() {
 源码：[`model_schema.h`](../ruvia-web/include/ruvia/model_schema.h)
 
 ```cpp
-struct signup final : ruvia::model_base<signup,
-    ruvia::required_field<"email", std::string, ruvia::field_wire_name<"emailAddress">, ruvia::email_rule<"bad email">>,
-    ruvia::optional_field<"tags", ruvia::model_array<std::string>, ruvia::each_rule<ruvia::min_bytes_rule<2, "too short">>>> {};
-// 等价宏：RUVIA_MODEL(signup,
-//     RUVIA_REQUIRED_FIELD_NAME("emailAddress", email, std::string, RUVIA_EMAIL("bad email")),
-//     RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<std::string>, RUVIA_EACH(RUVIA_MIN_BYTES(2, "too short"))));
+struct signup final : ruvia::model_base<signup, ruvia::validated,
+    ruvia::required_field<"email", std::string, ruvia::field_wire_name<"emailAddress">>,
+    ruvia::optional_field<"tags", ruvia::model_array<std::string>>> {};
+
+void validate(const signup& m, ruvia::validator& v) {
+    v.field<"email">(m).email("bad email");
+    v.field<"tags">(m).each([](auto& tag) { tag.min_bytes(2, "too short"); });
+}
 ```
 
 - **模板模型**：在 `template <typename T>` 后用 `RUVIA_TEMPLATE_MODEL(name, name<T>, ...)` 声明模型模板；第二个实参是完整的派生类型，后续字段声明与 `RUVIA_MODEL` 相同。
@@ -2759,7 +2837,7 @@ struct signup final : ruvia::model_base<signup,
   - **取出字段的所有权**：`std::move(m).take<"f">()` / `try_take<"f">()` 移出拥有型值；对视图只移出视图，不复制外部数据或延长其寿命。
 - **字段选项**：同一字段每种选项仅一次。`RUVIA_DEFAULT` 不能配必填或 `RUVIA_INITIAL`，`RUVIA_EMIT_NULL` 与 `RUVIA_OMIT_EMPTY` 互斥。只读字段不参与补丁，`RUVIA_RAW_JSON` 按原始片段处理字符串。
 - **类型限制**：`RUVIA_STRINGIFY_INT64` 仅限有符号或无符号 64 位整数，`RUVIA_DECIMAL_NUMBER` 仅限 `decimal`。`RUVIA_BYTES_*` 支持字节向量、以它为元素的模型数组（元素可空）或只读 span。动态 JSON 字段不接受字段级校验。
-- **命名与模型校验**：有效字段名和 `RUVIA_ALIAS` 必须是非空 UTF-8，模型内唯一。`RUVIA_MODEL_NAMING` 最多一个；`RUVIA_MODEL_VALIDATE` 可多次，回调接收只读模型和 `validator&` 或 `model_issue_sink&`。
+- **命名与模型校验**：有效字段名和 `RUVIA_ALIAS` 必须是非空 UTF-8，模型内唯一。`RUVIA_MODEL_NAMING` 和 `ruvia::validated` 各最多一个。
 
 <a id="api-model-json-h"></a>
 
@@ -2781,7 +2859,7 @@ struct signup final : ruvia::model_base<signup,
 
 `RUVIA_RAW_JSON` 的 `std::string` 保存一个完整 JSON 值的原文，不含外围空白。字符串值保留引号和转义；非可空字段把 JSON `null` 保存为四个字符，可空字段则进入显式空状态。片段受输入配额和 `reject_duplicate_keys_` 约束。文本、动态 JSON、`mutable_json` 和类型化 JWT 声明按 JSON 值嵌入片段，非法片段抛 `std::invalid_argument`。
 
-`model_array<std::optional<T>>` 中的 `null` 保留原下标。`RUVIA_EACH` 跳过空元素，对其余元素按 `T` 校验；例如 `[null,0]` 的第二项不满足 `RUVIA_MIN(1, ...)` 时，路径以 `[1]` 结尾。
+`model_array<std::optional<T>>` 中的 `null` 保留原下标。`each` 跳过空元素，对其余元素按 `T` 校验；例如 `[null,0]` 的第二项不满足 `min(1)` 时，路径以 `[1]` 结尾。
 
 <a id="api-model-form-h"></a>
 
@@ -2823,13 +2901,22 @@ struct signup final : ruvia::model_base<signup,
 #include "ruvia/model_binding.h"
 #include "ruvia/routes.h"
 
-RUVIA_MODEL(create_user_req,
-    RUVIA_REQUIRED_FIELD(username, std::string, RUVIA_MIN_CHARS(3, "too short"), RUVIA_MAX_BYTES(64, "too long")),
-    RUVIA_OPTIONAL_FIELD(age, std::uint16_t, RUVIA_MIN(13, "underage")));
+RUVIA_MODEL(create_user_req, ruvia::validated,
+    RUVIA_REQUIRED_FIELD(username, std::string),
+    RUVIA_OPTIONAL_FIELD(age, std::uint16_t));
 
-RUVIA_MODEL(page_query,
-    RUVIA_OPTIONAL_FIELD(limit, std::uint32_t, RUVIA_DEFAULT_VALUE(20U), RUVIA_MAX(100, "max 100")),
+void validate(const create_user_req& m, ruvia::validator& v) {
+    v.field<"username">(m).min_chars(3, "too short").max_bytes(64, "too long");
+    v.field<"age">(m).min(13, "underage");
+}
+
+RUVIA_MODEL(page_query, ruvia::validated,
+    RUVIA_OPTIONAL_FIELD(limit, std::uint32_t, RUVIA_DEFAULT_VALUE(20U)),
     RUVIA_OPTIONAL_FIELD(ids, ruvia::model_array<std::uint32_t>));
+
+void validate(const page_query& m, ruvia::validator& v) {
+    v.field<"limit">(m).max(100, "max 100");
+}
 
 constexpr ruvia::json_parse_options create_options{.limits_ = {.reject_unknown_fields_ = true}};
 constexpr ruvia::form_parse_options query_options{

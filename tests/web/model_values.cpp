@@ -37,8 +37,15 @@ RUVIA_MODEL(comparable_tree, RUVIA_REQUIRED_FIELD(value, std::int32_t), RUVIA_OP
 using number_view = std::span<const int>;
 using fixed_number_view = std::span<const int, 2>;
 RUVIA_MODEL(number_views,
+    ruvia::validated,
     RUVIA_REQUIRED_FIELD(pair, fixed_number_view),
-    RUVIA_OPTIONAL_FIELD(data, number_view, RUVIA_MIN(2, "too few"), RUVIA_EACH(RUVIA_MIN(0, "negative"))));
+    RUVIA_OPTIONAL_FIELD(data, number_view));
+
+void validate(const number_views& m, ruvia::validator& v) {
+    v.field<"data">(m).min(2, "too few").each([](auto& item) {
+        item.min(0, "negative");
+    });
+}
 
 template <typename source>
 concept can_set_numbers = requires(number_views& item, source&& value) { item.set<"data">(std::forward<source>(value)); };
@@ -100,7 +107,11 @@ ruvia::json_value dynamic_null_default() {
     return ++evaluations, ruvia::json_value::parse("null").value();
 }
 
-RUVIA_MODEL(optional_default, RUVIA_OPTIONAL_FIELD(value, std::int32_t, RUVIA_DEFAULT_FN(evaluated_default), RUVIA_MIN(5, "too small")));
+RUVIA_MODEL(optional_default, ruvia::validated, RUVIA_OPTIONAL_FIELD(value, std::int32_t, RUVIA_DEFAULT_FN(evaluated_default)));
+
+void validate(const optional_default& m, ruvia::validator& v) {
+    v.field<"value">(m).min(5, "too small");
+}
 RUVIA_MODEL(nullable_default, RUVIA_OPTIONAL_FIELD(value, std::int32_t, RUVIA_NULLABLE, RUVIA_DEFAULT_FN(evaluated_default)));
 RUVIA_MODEL(null_default, RUVIA_OPTIONAL_FIELD(value, std::int32_t, RUVIA_NULLABLE, RUVIA_DEFAULT_VALUE(nullptr)));
 RUVIA_MODEL(nullable_dynamic_default, RUVIA_OPTIONAL_FIELD(value, ruvia::json_value, RUVIA_NULLABLE, RUVIA_DEFAULT_FN(dynamic_null_default)));
@@ -115,9 +126,23 @@ RUVIA_MODEL(required_value, RUVIA_REQUIRED_FIELD(value, std::string));
 RUVIA_MODEL(optional_value, RUVIA_OPTIONAL_FIELD(value, std::string));
 RUVIA_MODEL(required_nullable_value, RUVIA_REQUIRED_FIELD(value, std::string, RUVIA_NULLABLE));
 RUVIA_MODEL(optional_nullable_value, RUVIA_OPTIONAL_FIELD(value, std::string, RUVIA_NULLABLE));
-RUVIA_MODEL(default_value, RUVIA_OPTIONAL_FIELD(value, std::string, RUVIA_DEFAULT_VALUE("fallback"), RUVIA_MIN_BYTES(2, "too short")));
-RUVIA_MODEL(nullable_default_value, RUVIA_OPTIONAL_FIELD(value, std::string, RUVIA_NULLABLE, RUVIA_DEFAULT_VALUE("fallback"), RUVIA_MIN_BYTES(2, "too short")));
-RUVIA_MODEL(invalid_default_value, RUVIA_OPTIONAL_FIELD(value, std::uint32_t, RUVIA_DEFAULT_VALUE(3), RUVIA_MIN(5, "too small")));
+RUVIA_MODEL(default_value, ruvia::validated, RUVIA_OPTIONAL_FIELD(value, std::string, RUVIA_DEFAULT_VALUE("fallback")));
+
+void validate(const default_value& m, ruvia::validator& v) {
+    v.field<"value">(m).min_bytes(2, "too short");
+}
+
+RUVIA_MODEL(nullable_default_value, ruvia::validated, RUVIA_OPTIONAL_FIELD(value, std::string, RUVIA_NULLABLE, RUVIA_DEFAULT_VALUE("fallback")));
+
+void validate(const nullable_default_value& m, ruvia::validator& v) {
+    v.field<"value">(m).min_bytes(2, "too short");
+}
+
+RUVIA_MODEL(invalid_default_value, ruvia::validated, RUVIA_OPTIONAL_FIELD(value, std::uint32_t, RUVIA_DEFAULT_VALUE(3)));
+
+void validate(const invalid_default_value& m, ruvia::validator& v) {
+    v.field<"value">(m).min(5, "too small");
+}
 RUVIA_MODEL(named_value, RUVIA_OPTIONAL_FIELD_NAME("wire_value", value, std::string, RUVIA_NULLABLE, RUVIA_DEFAULT_VALUE("fallback")));
 RUVIA_MODEL(patch_value, RUVIA_OPTIONAL_FIELD(enabled, bool), RUVIA_OPTIONAL_FIELD(remark, std::string, RUVIA_NULLABLE));
 RUVIA_MODEL(nested_values, RUVIA_REQUIRED_FIELD(children, ruvia::model_array<nullable_default_value>));
@@ -336,8 +361,7 @@ TEST(Ruvia, model_span_fields_preserve_presence_and_borrowed_elements_across_cop
     EXPECT_EQ(source.get_or<"data">(numbers).data(), numbers.data());
     EXPECT_THROW((void)source.get<"pair">(), std::logic_error);
     source.set<"pair">(pair).set<"data">(numbers);
-    ruvia::validator checks;
-    ruvia::validate_model(source, checks);
+    const auto checks = ruvia::validate_model(source);
     ASSERT_EQ(checks.issues().size(), 2U);
     EXPECT_EQ(checks.issues()[0].field(), "data");
     EXPECT_EQ(checks.issues()[1].field(), "data[0]");
@@ -462,6 +486,9 @@ TEST(Ruvia, model_containers_lifecycle_ranges_bool_span_and_zero_copy_contracts)
 TEST(Ruvia, model_defaults_evaluation_lifecycle_nullability_and_exception_unwinding) {
     evaluations = 0;
     optional_default constructed;
+    EXPECT_TRUE(ruvia::validate_model(constructed).ok());
+    EXPECT_EQ(evaluations, 0U);
+    EXPECT_EQ(constructed.try_get<"value">(), nullptr);
     const auto od_j = ruvia::parse_json<optional_default>(R"({"value":9})").value(), od_f = ruvia::parse_form<optional_default>("value=9").value();
     EXPECT_TRUE(constructed.try_get<"value">() == nullptr && od_j.get<"value">() == 9 && ruvia::parse_json<nullable_default>(R"({"value":null})").value().is_null<"value">() && ruvia::parse_json<optional_default>(R"({"value":3})").error().code() == ruvia::model_parse_error::code_type::validation_failed && od_f.get<"value">() == 9 && invalid_format(ruvia::parse_form<optional_default>("value=wrong")) && invalid_format(ruvia::parse_form<optional_default>("value=8&value=9")));
     for (auto bad : {R"({"value":null})", R"({"value":"wrong"})", R"({"value":8,"value":9})", R"({"value":)"}) {
@@ -617,10 +644,9 @@ TEST(Ruvia, model_dynamic_fields_nullability_setters_and_owned_token_rebinding) 
     EXPECT_EQ(ruvia::to_json(req_dyn), R"({"value":false})");
 
     required_nullable_dynamic_value req_null;
-    ruvia::validator v_miss, v_ok;
-    ruvia::validate_model(req_null, v_miss);
+    const auto v_miss = ruvia::validate_model(req_null);
     req_null.set<"value">(nullptr);
-    ruvia::validate_model(req_null, v_ok);
+    const auto v_ok = ruvia::validate_model(req_null);
     nullable_response resp;
     resp.set<"required">(nullptr).set<"optional">(nullptr).set<"dynamic">(ruvia::json_value::parse("null").value());
     EXPECT_TRUE(!v_miss.ok() && v_ok.ok() && ruvia::to_json(req_null) == R"({"value":null})" && ruvia::to_json(resp) == R"({"required":null,"optional":null,"dynamic":null})");

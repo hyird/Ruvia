@@ -287,6 +287,18 @@ if(RUVIA_BUILD_WEB)
         COMMAND "${CMAKE_COMMAND}" --build "${PROJECT_BINARY_DIR}" --config $<CONFIG> --target ruvia_web_controller_model_signature_mismatch_test)
     set_tests_properties(ruvia_controller_model_signature_mismatch_fails PROPERTIES WILL_FAIL TRUE TIMEOUT 60)
 
+    foreach(case IN ITEMS missing_declaration wrong_return wrong_parameter copied_validator unknown_field invalid_rule)
+        set(target ruvia_model_validation_${case})
+        add_library(${target} OBJECT EXCLUDE_FROM_ALL web/model_validation_negative.cpp)
+        target_link_libraries(${target} PRIVATE ruvia::web)
+        string(TOUPPER "${case}" case_define)
+        target_compile_definitions(${target} PRIVATE RUVIA_TEST_${case_define})
+        ruvia_configure_development_target(${target})
+        add_test(NAME ${target}_fails
+            COMMAND "${CMAKE_COMMAND}" --build "${PROJECT_BINARY_DIR}" --config $<CONFIG> --target ${target})
+        set_tests_properties(${target}_fails PROPERTIES WILL_FAIL TRUE TIMEOUT 60 RUN_SERIAL TRUE)
+    endforeach()
+
     # Process-singleton application fixtures run in separate test executables;
     # their sources are excluded from ruvia_web_unit_tests.
     ruvia_add_web_test(ruvia_app_startup 30 web/app/startup.cpp)
@@ -373,6 +385,8 @@ if(RUVIA_BUILD_WEB)
     endif()
 
     # Feature files join the unit suite only when their feature is built.
+    # Keep the validation callback definition out of the caller's translation unit.
+    set_source_files_properties(web/model_validation_rules.cpp ${PROJECT_SOURCE_DIR}/examples/website/validation.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
     set(_ruvia_web_unit_sources
         web/app/config_validation.cpp
         web/app/route_conflict.cpp
@@ -401,6 +415,8 @@ if(RUVIA_BUILD_WEB)
         web/json_value.cpp
         web/model.cpp
         web/model_json.cpp
+        web/model_validation.cpp
+        web/model_validation_rules.cpp
         web/model_values.cpp
     )
     if(RUVIA_ENABLE_HTTP2)
@@ -428,6 +444,10 @@ if(RUVIA_ENABLE_DATABASE OR RUVIA_ENABLE_REDIS)
             db/repository.cpp
             db/repository_builders.cpp
             db/schema.cpp
+            db/website.cpp
+            ${PROJECT_SOURCE_DIR}/examples/website/controller.cpp
+            ${PROJECT_SOURCE_DIR}/examples/website/service.cpp
+            ${PROJECT_SOURCE_DIR}/examples/website/validation.cpp
         )
         if(RUVIA_ENABLE_MARIADB)
             list(APPEND _ruvia_db_sql_sources
@@ -444,7 +464,7 @@ if(RUVIA_ENABLE_DATABASE OR RUVIA_ENABLE_REDIS)
             )
         endif()
         ruvia_add_db_test(ruvia_db_sql_tests 360 ${_ruvia_db_sql_sources})
-        target_include_directories(ruvia_db_sql_tests PRIVATE ${PROJECT_SOURCE_DIR}/ruvia-web/src)
+        target_include_directories(ruvia_db_sql_tests PRIVATE ${PROJECT_SOURCE_DIR}/ruvia-web/src ${PROJECT_SOURCE_DIR}/examples)
     endif()
     if(RUVIA_ENABLE_REDIS)
         ruvia_add_db_test(ruvia_redis_tests 240

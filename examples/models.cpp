@@ -9,7 +9,6 @@
 #include <cstdint>
 #include <exception>
 #include <iostream>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -31,19 +30,74 @@ namespace ruvia::examples::models_example {
     return std::string_view(code).starts_with("CY-");
 }
 
-RUVIA_MODEL(profile_request, RUVIA_REQUIRED_FIELD_NAME("displayName", display_name, std::string, RUVIA_MIN_CHARS(2, "display name is too short"), RUVIA_MAX_CHARS(64, "display name is too long")), RUVIA_REQUIRED_FIELD(email, std::string, RUVIA_EMAIL("email format is invalid")), RUVIA_OPTIONAL_FIELD(age, std::uint32_t, RUVIA_MIN(0, "age is too small"), RUVIA_MAX(130, "age is too large")));
-RUVIA_MODEL(role_request, RUVIA_REQUIRED_FIELD(name, std::string, RUVIA_ONE_OF("role is not allowed", "admin", "user", "editor")), RUVIA_OPTIONAL_FIELD(level, std::uint32_t, RUVIA_MIN(1, "level is too small"), RUVIA_MAX(10, "level is too large")));
-RUVIA_MODEL(register_request, RUVIA_OPTIONAL_FIELD_NAME("user_name", username, std::string, RUVIA_DEFAULT_VALUE("guest"), RUVIA_PATTERN("^[a-z][a-z0-9_]*$", "username format is invalid")), RUVIA_REQUIRED_FIELD(password, std::string, RUVIA_MIN_BYTES(8, "password is too short")), RUVIA_OPTIONAL_FIELD(code, std::string, RUVIA_CUSTOM(has_ruvia_code_prefix, "code must use CY- prefix")), RUVIA_REQUIRED_FIELD(profile, profile_request), RUVIA_REQUIRED_FIELD(roles, ruvia::model_array<role_request>, RUVIA_MIN(1, "too few roles"), RUVIA_MAX(5, "too many roles")), RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<std::string>), RUVIA_OPTIONAL_FIELD(newsletter, bool));
+RUVIA_MODEL(profile_request, ruvia::validated,
+    RUVIA_REQUIRED_FIELD_NAME("displayName", display_name, std::string),
+    RUVIA_REQUIRED_FIELD(email, std::string),
+    RUVIA_OPTIONAL_FIELD(age, std::uint32_t));
+void validate(const profile_request& m, ruvia::validator& v) {
+    v.field<"display_name">(m).min_chars(2, "display name is too short").max_chars(64, "display name is too long");
+    v.field<"email">(m).email("email format is invalid");
+    v.field<"age">(m).min(0, "age is too small").max(130, "age is too large");
+}
+
+RUVIA_MODEL(role_request, ruvia::validated, RUVIA_REQUIRED_FIELD(name, std::string), RUVIA_OPTIONAL_FIELD(level, std::uint32_t));
+void validate(const role_request& m, ruvia::validator& v) {
+    v.field<"name">(m).one_of({"admin", "user", "editor"}, "role is not allowed");
+    v.field<"level">(m).min(1, "level is too small").max(10, "level is too large");
+}
+
+RUVIA_MODEL(register_request, ruvia::validated,
+    RUVIA_OPTIONAL_FIELD_NAME("user_name", username, std::string, RUVIA_DEFAULT_VALUE("guest")),
+    RUVIA_REQUIRED_FIELD(password, std::string),
+    RUVIA_OPTIONAL_FIELD(code, std::string),
+    RUVIA_REQUIRED_FIELD(profile, profile_request),
+    RUVIA_REQUIRED_FIELD(roles, ruvia::model_array<role_request>),
+    RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<std::string>),
+    RUVIA_OPTIONAL_FIELD(newsletter, bool));
+void validate(const register_request& m, ruvia::validator& v) {
+    v.field<"username">(m).pattern<"^[a-z][a-z0-9_]*$">("username format is invalid");
+    v.field<"password">(m).min_bytes(8, "password is too short");
+    v.field<"code">(m).custom(has_ruvia_code_prefix, "code must use CY- prefix");
+    v.field<"roles">(m).min(1, "too few roles").max(5, "too many roles");
+}
 RUVIA_MODEL(register_response, RUVIA_OPTIONAL_FIELD(username, std::string), RUVIA_OPTIONAL_FIELD_NAME("roleCount", role_count, std::uint32_t), RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<std::string>));
 RUVIA_MODEL(profile_changes, RUVIA_OPTIONAL_FIELD(enabled, bool), RUVIA_OPTIONAL_FIELD(remark, std::string, RUVIA_NULLABLE));
 RUVIA_MODEL(model_config, RUVIA_OPTIONAL_FIELD(retries, std::uint8_t, RUVIA_INITIAL_VALUE(3)), RUVIA_OPTIONAL_FIELD_NAME("timeoutMs", timeout_ms, std::uint16_t, RUVIA_INITIAL_VALUE(250)), RUVIA_OPTIONAL_FIELD(payload, std::vector<std::byte>));
-RUVIA_MODEL(contact_form, RUVIA_OPTIONAL_FIELD(name, std::string, RUVIA_MIN_CHARS(2, "name is too short")), RUVIA_OPTIONAL_FIELD(email, std::string, RUVIA_EMAIL("email format is invalid")), RUVIA_OPTIONAL_FIELD(message, std::string, RUVIA_MIN_CHARS(10, "message is too short")));
-RUVIA_MODEL(search_query, RUVIA_REQUIRED_FIELD(q, std::string, RUVIA_MIN_BYTES(2, "query is too short")), RUVIA_OPTIONAL_FIELD(page, std::uint32_t, RUVIA_MIN(1, "page is too small")));
-RUVIA_MODEL(category_params, RUVIA_REQUIRED_FIELD(id, std::string, RUVIA_MIN_BYTES(2, "category id is too short")));
-RUVIA_MODEL(request_headers, RUVIA_REQUIRED_FIELD_NAME("x-request-id", request_id, std::string, RUVIA_MIN_BYTES(8, "request id is too short")));
-RUVIA_MODEL(preferences_cookie, RUVIA_REQUIRED_FIELD(theme, std::string, RUVIA_ONE_OF("theme is not allowed", "light", "dark")));
+
+RUVIA_MODEL(contact_form, ruvia::validated, RUVIA_OPTIONAL_FIELD(name, std::string), RUVIA_OPTIONAL_FIELD(email, std::string), RUVIA_OPTIONAL_FIELD(message, std::string));
+void validate(const contact_form& m, ruvia::validator& v) {
+    v.field<"name">(m).min_chars(2, "name is too short");
+    v.field<"email">(m).email("email format is invalid");
+    v.field<"message">(m).min_chars(10, "message is too short");
+}
+
+RUVIA_MODEL(search_query, ruvia::validated, RUVIA_REQUIRED_FIELD(q, std::string), RUVIA_OPTIONAL_FIELD(page, std::uint32_t));
+void validate(const search_query& m, ruvia::validator& v) {
+    v.field<"q">(m).min_bytes(2, "query is too short");
+    v.field<"page">(m).min(1, "page is too small");
+}
+
+RUVIA_MODEL(category_params, ruvia::validated, RUVIA_REQUIRED_FIELD(id, std::string));
+void validate(const category_params& m, ruvia::validator& v) {
+    v.field<"id">(m).min_bytes(2, "category id is too short");
+}
+
+RUVIA_MODEL(request_headers, ruvia::validated, RUVIA_REQUIRED_FIELD_NAME("x-request-id", request_id, std::string));
+void validate(const request_headers& m, ruvia::validator& v) {
+    v.field<"request_id">(m).min_bytes(8, "request id is too short");
+}
+
+RUVIA_MODEL(preferences_cookie, ruvia::validated, RUVIA_REQUIRED_FIELD(theme, std::string));
+void validate(const preferences_cookie& m, ruvia::validator& v) {
+    v.field<"theme">(m).one_of({"light", "dark"}, "theme is not allowed");
+}
 RUVIA_MODEL(category, RUVIA_OPTIONAL_FIELD(name, std::string), RUVIA_OPTIONAL_FIELD(children, ruvia::model_boxed_array<category>));
-RUVIA_MODEL(import_record, RUVIA_REQUIRED_FIELD(name, std::string), RUVIA_REQUIRED_FIELD(count, std::int64_t), RUVIA_OPTIONAL_FIELD(ratio, double), RUVIA_OPTIONAL_FIELD(enabled, bool), RUVIA_OPTIONAL_FIELD(labels, ruvia::model_array<std::string>), RUVIA_OPTIONAL_FIELD(metadata, ruvia::json_object));
+RUVIA_MODEL(import_record, ruvia::validated, RUVIA_REQUIRED_FIELD(name, std::string), RUVIA_REQUIRED_FIELD(count, std::int64_t), RUVIA_OPTIONAL_FIELD(ratio, double), RUVIA_OPTIONAL_FIELD(enabled, bool), RUVIA_OPTIONAL_FIELD(labels, ruvia::model_array<std::string>), RUVIA_OPTIONAL_FIELD(metadata, ruvia::json_object));
+
+void validate(const import_record& m, ruvia::validator& v) {
+    v.field<"name">(m).min_bytes(2, "name is too short");
+    v.field<"count">(m).between(1, 100);
+}
 
 class model_controller final {
 public:
@@ -176,10 +230,10 @@ int run_offline_demo() {
     }
     input.assign("original buffer overwritten");
 
-    ruvia::validator validation;
-    const std::optional<std::string_view> name{owned.get<"name">()};
-    const std::optional<std::int64_t> count{owned.get<"count">()};
-    validation.required(name, "name").check(name, "name", RUVIA_MIN_BYTES(2, "name is too short"){}).range(count, "count", 1, 100);
+    // A locally constructed record has not passed through a request binder.
+    import_record local;
+    local.set<"name">("local").set<"count">(1);
+    const auto validation = ruvia::validate_model(local);
     if (!validation.ok()) {
         print_issues(validation.issues());
         return 1;

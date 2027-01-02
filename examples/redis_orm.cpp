@@ -34,7 +34,12 @@ RUVIA_MODEL(cached_user,
     RUVIA_REQUIRED_FIELD(name, std::string, RUVIA_REDIS_TAG, RUVIA_REDIS_SORTABLE),
     RUVIA_REQUIRED_FIELD(age, std::uint32_t, RUVIA_REDIS_NUMERIC));
 
-RUVIA_MODEL(create_cached_user, RUVIA_REQUIRED_FIELD(id, std::string, RUVIA_MIN_BYTES(1, "id is required"), RUVIA_MAX_BYTES(64, "id is too long")), RUVIA_REQUIRED_FIELD(name, std::string, RUVIA_MIN_BYTES(1, "name is required"), RUVIA_MAX_BYTES(120, "name is too long")), RUVIA_REQUIRED_FIELD(age, std::uint32_t, RUVIA_MAX(130, "age is too large")));
+RUVIA_MODEL(create_cached_user, ruvia::validated, RUVIA_REQUIRED_FIELD(id, std::string), RUVIA_REQUIRED_FIELD(name, std::string), RUVIA_REQUIRED_FIELD(age, std::uint32_t));
+void validate(const create_cached_user& m, ruvia::validator& v) {
+    v.field<"id">(m).min_bytes(1, "id is required").max_bytes(64, "id is too long");
+    v.field<"name">(m).min_bytes(1, "name is required").max_bytes(120, "name is too long");
+    v.field<"age">(m).max(130, "age is too large");
+}
 
 RUVIA_MODEL(cached_user_response, RUVIA_REQUIRED_FIELD(id, std::string), RUVIA_REQUIRED_FIELD(name, std::string), RUVIA_REQUIRED_FIELD(age, std::uint32_t));
 

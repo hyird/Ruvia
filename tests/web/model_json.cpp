@@ -108,23 +108,44 @@ RUVIA_MODEL(codec_node, RUVIA_REQUIRED_FIELD(name, std::string), RUVIA_OPTIONAL_
 RUVIA_MODEL(nullable_node, RUVIA_OPTIONAL_FIELD(children, ruvia::model_boxed_array<nullable_node>, RUVIA_NULLABLE));
 RUVIA_MODEL(codec_envelope, RUVIA_REQUIRED_FIELD(single, codec_leaf), RUVIA_REQUIRED_FIELD(array, ruvia::model_array<codec_leaf>), RUVIA_REQUIRED_FIELD(boxed, ruvia::model_boxed_array<codec_leaf>), RUVIA_REQUIRED_FIELD(tree, codec_node));
 RUVIA_MODEL(codec_presence, RUVIA_REQUIRED_FIELD(required, std::string), RUVIA_OPTIONAL_FIELD(nullable, std::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(defaulted, std::int32_t, RUVIA_DEFAULT_FN(counted_default<7>)), RUVIA_OPTIONAL_FIELD(emitted, std::string, RUVIA_NULLABLE, RUVIA_EMIT_NULL), RUVIA_OPTIONAL_FIELD(empty, std::string, RUVIA_OMIT_EMPTY));
-RUVIA_MODEL(codec_rules, RUVIA_REQUIRED_FIELD(value, std::string, RUVIA_CUSTOM(counted_predicate, "not valid")));
+RUVIA_MODEL(codec_rules, ruvia::validated, RUVIA_REQUIRED_FIELD(value, std::string));
+
+void validate(const codec_rules& m, ruvia::validator& v) {
+    v.field<"value">(m).custom(counted_predicate, "not valid");
+}
+
 RUVIA_MODEL(deferred_child,
-    RUVIA_REQUIRED_FIELD(value, std::string, RUVIA_CUSTOM(counted_predicate, "not valid")),
+    ruvia::validated,
+    RUVIA_REQUIRED_FIELD(value, std::string),
     RUVIA_OPTIONAL_FIELD(limit, std::int32_t, RUVIA_NULLABLE, RUVIA_DEFAULT_FN(counted_default<7>)));
+
+void validate(const deferred_child& m, ruvia::validator& v) {
+    v.field<"value">(m).custom(counted_predicate, "not valid");
+}
 RUVIA_MODEL(deferred_root,
     RUVIA_REQUIRED_FIELD(child, deferred_child, RUVIA_ALIAS("legacy")),
     RUVIA_REQUIRED_FIELD(id, std::uint32_t),
     RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<std::string>));
 using deferred_choice = ruvia::tagged_variant<"kind", ruvia::tagged_case<"record", deferred_child>>;
 RUVIA_MODEL(nullable_items,
-    RUVIA_REQUIRED_FIELD(values, ruvia::model_array<std::optional<std::int32_t>>, RUVIA_EACH(RUVIA_MIN(1, "positive"))),
+    ruvia::validated,
+    RUVIA_REQUIRED_FIELD(values, ruvia::model_array<std::optional<std::int32_t>>),
     RUVIA_OPTIONAL_FIELD(records, ruvia::model_array<std::optional<deferred_choice>>),
     RUVIA_OPTIONAL_FIELD(bytes, ruvia::model_array<std::optional<std::vector<std::byte>>>, RUVIA_BYTES_HEX));
+
+void validate(const nullable_items& m, ruvia::validator& v) {
+    v.field<"values">(m).each([](auto& item) {
+        item.min(1, "positive");
+    });
+}
 RUVIA_MODEL(raw_payload,
     RUVIA_REQUIRED_FIELD(payload, std::string, RUVIA_RAW_JSON),
     RUVIA_OPTIONAL_FIELD(other, std::string, RUVIA_RAW_JSON, RUVIA_NULLABLE));
-RUVIA_MODEL(codec_throwing_rules, RUVIA_REQUIRED_FIELD(value, std::string, RUVIA_CUSTOM(allocation_failing_predicate, "not a data error")));
+RUVIA_MODEL(codec_throwing_rules, ruvia::validated, RUVIA_REQUIRED_FIELD(value, std::string));
+
+void validate(const codec_throwing_rules& m, ruvia::validator& v) {
+    v.field<"value">(m).custom(allocation_failing_predicate, "not a data error");
+}
 RUVIA_MODEL(codec_dynamic, RUVIA_REQUIRED_FIELD(value, ruvia::json_value), RUVIA_REQUIRED_FIELD(object, ruvia::json_object));
 RUVIA_MODEL(dynamic_output, RUVIA_REQUIRED_FIELD(value, ruvia::json_value_view, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(object, ruvia::json_object_view));
 RUVIA_MODEL(nested_dynamic_output, RUVIA_REQUIRED_FIELD(children, ruvia::model_map<ruvia::model_array<dynamic_output>>));
@@ -210,27 +231,83 @@ RUVIA_MODEL(counted_lifecycle, RUVIA_OPTIONAL_FIELD(seeded, std::int32_t, RUVIA_
 RUVIA_MODEL(payload_initial_model, RUVIA_OPTIONAL_FIELD(payload, std::string, RUVIA_INITIAL_FN(initial_payload)));
 
 RUVIA_MODEL(json_token_holder, RUVIA_OPTIONAL_FIELD(object, ruvia::json_object), RUVIA_OPTIONAL_FIELD(items, ruvia::model_array<ruvia::json_value>));
-RUVIA_MODEL(json_validated_child, RUVIA_REQUIRED_FIELD(name, std::string, RUVIA_MIN_BYTES(3, "name too short")));
+RUVIA_MODEL(json_validated_child, ruvia::validated, RUVIA_REQUIRED_FIELD(name, std::string));
+
+void validate(const json_validated_child& m, ruvia::validator& v) {
+    v.field<"name">(m).min_bytes(3, "name too short");
+}
 RUVIA_MODEL(json_object_child, RUVIA_REQUIRED_FIELD(name, std::string));
 RUVIA_MODEL(json_object_envelope, RUVIA_REQUIRED_FIELD(child, json_object_child), RUVIA_REQUIRED_FIELD(items, ruvia::model_array<json_object_child>));
 
-RUVIA_MODEL(precise_numeric_bounds, RUVIA_OPTIONAL_FIELD(unsigned_limit, double, RUVIA_MAX(std::numeric_limits<std::uint64_t>::max(), "too large")), RUVIA_OPTIONAL_FIELD(signed_limit, double, RUVIA_MIN(std::numeric_limits<std::int64_t>::min() + 1, "too small"), RUVIA_MAX(std::numeric_limits<std::int64_t>::max(), "too large")), RUVIA_OPTIONAL_FIELD(exact_minimum, double, RUVIA_MIN(9007199254740993LL, "too small")));
-RUVIA_MODEL(character_class_rules, RUVIA_OPTIONAL_FIELD(pattern_lower, std::string, RUVIA_PATTERN(R"(^[\--0]$)", "invalid class")), RUVIA_OPTIONAL_FIELD(pattern_not_lower, std::string, RUVIA_PATTERN(R"(^[^\--0]$)", "invalid class")), RUVIA_OPTIONAL_FIELD(pattern_upper, std::string, RUVIA_PATTERN(R"(^[A-\]]$)", "invalid class")), RUVIA_OPTIONAL_FIELD(pattern_not_upper, std::string, RUVIA_PATTERN(R"(^[^A-\]]$)", "invalid class")), RUVIA_OPTIONAL_FIELD(pattern_digits, std::string, RUVIA_PATTERN(R"(^[\d]$)", "invalid class")), RUVIA_OPTIONAL_FIELD(pattern_tail, std::string, RUVIA_PATTERN("^[a-]$", "invalid class")), RUVIA_OPTIONAL_FIELD(pattern_escaped_dash, std::string, RUVIA_PATTERN(R"(^[a\-z]$)", "invalid class")));
-inline constexpr auto wide_class_pattern = ruvia::fixed_string{"^[^aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]*$"};
-RUVIA_MODEL(bounded_pattern_rules, RUVIA_OPTIONAL_FIELD(wide_class, std::string, RUVIA_PATTERN(wide_class_pattern, "invalid class")), RUVIA_OPTIONAL_FIELD(backtracking, std::string, RUVIA_PATTERN("^a*a*a*b$", "pattern match limit exceeded")));
-RUVIA_MODEL(lazy_path_item, RUVIA_OPTIONAL_FIELD(value, std::int32_t, RUVIA_MIN(0, "must not be negative")));
-RUVIA_MODEL(lazy_path_envelope, RUVIA_REQUIRED_FIELD_NAME("field_name_longer_than_small_string_storage", label, std::string, RUVIA_MIN_BYTES(1, "must not be empty")), RUVIA_OPTIONAL_FIELD(items, ruvia::model_array<lazy_path_item>), RUVIA_OPTIONAL_FIELD(boxed, ruvia::model_boxed_array<lazy_path_item>));
-RUVIA_MODEL(email_rule_model, RUVIA_REQUIRED_FIELD(mail, std::string, RUVIA_EMAIL("invalid email")));
+RUVIA_MODEL(precise_numeric_bounds, ruvia::validated,
+    RUVIA_OPTIONAL_FIELD(unsigned_limit, double),
+    RUVIA_OPTIONAL_FIELD(signed_limit, double),
+    RUVIA_OPTIONAL_FIELD(exact_minimum, double));
 
-struct validate_nested_default_child_fn final {
-    void operator()(const auto& self, auto& sink) const {
-        if (self.template get<"id">() > self.template get<"limit">()) {
-            sink.add("id", "range", "id exceeds limit");
-        }
+void validate(const precise_numeric_bounds& m, ruvia::validator& v) {
+    v.field<"unsigned_limit">(m).max((std::numeric_limits<std::uint64_t>::max)(), "too large");
+    v.field<"signed_limit">(m).min((std::numeric_limits<std::int64_t>::min)() + 1, "too small").max((std::numeric_limits<std::int64_t>::max)(), "too large");
+    v.field<"exact_minimum">(m).min(9007199254740993LL, "too small");
+}
+
+RUVIA_MODEL(character_class_rules, ruvia::validated,
+    RUVIA_OPTIONAL_FIELD(pattern_lower, std::string),
+    RUVIA_OPTIONAL_FIELD(pattern_not_lower, std::string),
+    RUVIA_OPTIONAL_FIELD(pattern_upper, std::string),
+    RUVIA_OPTIONAL_FIELD(pattern_not_upper, std::string),
+    RUVIA_OPTIONAL_FIELD(pattern_digits, std::string),
+    RUVIA_OPTIONAL_FIELD(pattern_tail, std::string),
+    RUVIA_OPTIONAL_FIELD(pattern_escaped_dash, std::string));
+
+void validate(const character_class_rules& m, ruvia::validator& v) {
+    v.field<"pattern_lower">(m).pattern<R"(^[\--0]$)">("invalid class");
+    v.field<"pattern_not_lower">(m).pattern<R"(^[^\--0]$)">("invalid class");
+    v.field<"pattern_upper">(m).pattern<R"(^[A-\]]$)">("invalid class");
+    v.field<"pattern_not_upper">(m).pattern<R"(^[^A-\]]$)">("invalid class");
+    v.field<"pattern_digits">(m).pattern<R"(^[\d]$)">("invalid class");
+    v.field<"pattern_tail">(m).pattern<"^[a-]$">("invalid class");
+    v.field<"pattern_escaped_dash">(m).pattern<R"(^[a\-z]$)">("invalid class");
+}
+inline constexpr auto wide_class_pattern = ruvia::fixed_string{"^[^aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]*$"};
+RUVIA_MODEL(bounded_pattern_rules, ruvia::validated,
+    RUVIA_OPTIONAL_FIELD(wide_class, std::string),
+    RUVIA_OPTIONAL_FIELD(backtracking, std::string));
+
+void validate(const bounded_pattern_rules& m, ruvia::validator& v) {
+    v.field<"wide_class">(m).pattern<wide_class_pattern>("invalid class");
+    v.field<"backtracking">(m).pattern<"^a*a*a*b$">("pattern match limit exceeded");
+}
+
+RUVIA_MODEL(lazy_path_item, ruvia::validated, RUVIA_OPTIONAL_FIELD(value, std::int32_t));
+
+void validate(const lazy_path_item& m, ruvia::validator& v) {
+    v.field<"value">(m).min(0, "must not be negative");
+}
+
+RUVIA_MODEL(lazy_path_envelope, ruvia::validated,
+    RUVIA_REQUIRED_FIELD_NAME("field_name_longer_than_small_string_storage", label, std::string),
+    RUVIA_OPTIONAL_FIELD(items, ruvia::model_array<lazy_path_item>),
+    RUVIA_OPTIONAL_FIELD(boxed, ruvia::model_boxed_array<lazy_path_item>));
+
+void validate(const lazy_path_envelope& m, ruvia::validator& v) {
+    v.field<"label">(m).min_bytes(1, "must not be empty");
+}
+
+RUVIA_MODEL(email_rule_model, ruvia::validated, RUVIA_REQUIRED_FIELD(mail, std::string));
+
+void validate(const email_rule_model& m, ruvia::validator& v) {
+    v.field<"mail">(m).email("invalid email");
+}
+
+RUVIA_MODEL(nested_default_validated_child, ruvia::validated,
+    RUVIA_REQUIRED_FIELD(id, std::int32_t),
+    RUVIA_OPTIONAL_FIELD(limit, std::int32_t, RUVIA_DEFAULT_VALUE(10)));
+
+void validate(const nested_default_validated_child& m, ruvia::validator& v) {
+    if (m.get<"id">() > m.get<"limit">()) {
+        v.field<"id">(m).error("range", "id exceeds limit");
     }
-};
-inline constexpr validate_nested_default_child_fn validate_nested_default_child{};
-RUVIA_MODEL(nested_default_validated_child, RUVIA_MODEL_VALIDATE(validate_nested_default_child), RUVIA_REQUIRED_FIELD(id, std::int32_t), RUVIA_OPTIONAL_FIELD(limit, std::int32_t, RUVIA_DEFAULT_VALUE(10)));
+}
 RUVIA_MODEL(nested_default_validated_parent, RUVIA_REQUIRED_FIELD(count, std::int32_t), RUVIA_OPTIONAL_FIELD(child, nested_default_validated_child), RUVIA_OPTIONAL_FIELD(items, ruvia::model_array<nested_default_validated_child>), RUVIA_OPTIONAL_FIELD(by_key, ruvia::model_map<nested_default_validated_child>));
 
 RUVIA_MODEL(throwing_initial_variant_alt, RUVIA_REQUIRED_FIELD(label, std::string, RUVIA_INITIAL_FN(throwing_variant_initial_provider)));
@@ -321,8 +398,7 @@ template <ruvia::fixed_string field_name>
 void check_character_class_rule(std::string_view value, bool matches) {
     character_class_rules model;
     model.set<field_name>(value);
-    validator r;
-    ruvia::validate_model(model, r);
+    const auto r = ruvia::validate_model(model);
     EXPECT_TRUE(r.ok() == matches && r.issues().size() == (matches ? 0U : 1U)) << value;
     if (!matches && !r.issues().empty()) {
         expect_issue(r.issues().front(), field_name.view(), "pattern", "invalid class");
@@ -376,8 +452,7 @@ TEST(Ruvia, model_span_outputs_borrow_models_text_and_json_until_encoding) {
     span_response response;
     response.set<"items">(items).set<"names">(names).set<"notes">(std::span<const ruvia::model_string_view>{}).set<"tokens">(tokens);
     EXPECT_THROW((void)ruvia::to_json(response), std::logic_error);
-    validator checks;
-    ruvia::validate_model(response, checks);
+    const auto checks = ruvia::validate_model(response);
     ASSERT_EQ(checks.issues().size(), 1U);
     expect_issue(checks.issues().front(), "items[1].id", "required");
 
@@ -1212,24 +1287,24 @@ TEST(Ruvia, json_value_pointer_edges_traversal_exceptions_and_model_extraction) 
 
 TEST(Ruvia, validator_rules_numeric_precision_and_email) {
     validator v;
-    v.required(std::optional<std::string>{"x"}, "present");
-    v.required(std::optional<std::string>{}, "absent", "absent is required");
+    v.value(std::optional<std::string>{"x"}, "present").required();
+    v.value(std::optional<std::string>{}, "absent").required("absent is required");
     const std::optional<std::string> abc{"abc"};
-    v.check(abc, "f", RUVIA_MIN_BYTES(2, "short"){}, RUVIA_MAX_BYTES(5, "long"){}, RUVIA_MIN_CHARS(2, "short"){}, RUVIA_MAX_CHARS(5, "long"){});
-    v.check(abc, "f", RUVIA_MIN_BYTES(5, "short"){}, RUVIA_MAX_BYTES(2, "long"){});
-    v.check(std::optional<std::string>{}, "g", RUVIA_MIN_BYTES(100, "short"){});
-    v.range(std::optional<int>{5}, "n", 1, 10);
-    v.range(std::optional<int>{5}, "n", 6, 10);
-    v.range(std::optional<int>{5}, "high", 1, 3);
-    v.range(std::optional<int>{1}, "atMin", 1, 10);
-    v.range(std::optional<int>{10}, "atMax", 1, 10);
-    v.range(std::optional<int>{}, "absent", 1, 3);
-    v.one_of(std::optional<std::string>{"b"}, "s", {"a", "b", "c"});
-    v.one_of(std::optional<std::string>{"b"}, "s", {"x", "y"});
-    v.one_of(std::optional<std::string>{}, "a", {"x", "y"});
-    v.range(std::optional<double>{0.5}, "d", 0.0, 1.0);
-    v.range(std::optional<double>{-0.1}, "d", 0.0, 1.0);
-    v.range(std::optional<double>{1.1}, "d", 0.0, 1.0);
+    v.value(abc, "f").min_bytes(2, "short").max_bytes(5, "long").min_chars(2, "short").max_chars(5, "long");
+    v.value(abc, "f").min_bytes(5, "short").max_bytes(2, "long");
+    v.value(std::optional<std::string>{}, "g").min_bytes(100, "short");
+    v.value(std::optional<int>{5}, "n").between(1, 10);
+    v.value(std::optional<int>{5}, "n").between(6, 10);
+    v.value(std::optional<int>{5}, "high").between(1, 3);
+    v.value(std::optional<int>{1}, "atMin").between(1, 10);
+    v.value(std::optional<int>{10}, "atMax").between(1, 10);
+    v.value(std::optional<int>{}, "absent").between(1, 3);
+    v.value(std::optional<std::string>{"b"}, "s").one_of({"a", "b", "c"});
+    v.value(std::optional<std::string>{"b"}, "s").one_of({"x", "y"});
+    v.value(std::optional<std::string>{}, "a").one_of({"x", "y"});
+    v.value(std::optional<double>{0.5}, "d").between(0.0, 1.0);
+    v.value(std::optional<double>{-0.1}, "d").between(0.0, 1.0);
+    v.value(std::optional<double>{1.1}, "d").between(0.0, 1.0);
     expect_issue_codes(v, {"required", "too_small", "too_big", "too_small", "too_big", "one_of", "too_small", "too_big"});
 
     constexpr auto inf = std::numeric_limits<double>::infinity(), nan = std::numeric_limits<double>::quiet_NaN();
@@ -1238,15 +1313,15 @@ TEST(Ruvia, validator_rules_numeric_precision_and_email) {
     (void)i64_max_u;
     validator ok, bad;
     const auto r_ok = [&](auto val, auto lo, auto hi) {
-        ok.range(std::optional{val}, "k", lo, hi);
+        ok.value(std::optional{val}, "k").between(lo, hi);
     };
     const auto r_bad = [&](auto val, auto lo, auto hi) {
-        bad.range(std::optional{val}, "k", lo, hi);
+        bad.value(std::optional{val}, "k").between(lo, hi);
     };
     for (const int n : {1, 5, 10}) {
         r_ok(bounded_value{n}, value_bound{1}, value_bound{10});
     }
-    ok.range(std::optional<bounded_value>{}, "k", value_bound{1}, value_bound{10});
+    ok.value(std::optional<bounded_value>{}, "k").between(value_bound{1}, value_bound{10});
     r_ok(std::uint64_t{5}, -1, 10);
     r_ok(std::int64_t{5}, 0U, 10U);
     r_ok(u64_max, 0, u64_max);
@@ -1262,9 +1337,9 @@ TEST(Ruvia, validator_rules_numeric_precision_and_email) {
     EXPECT_TRUE(ok.ok());
 
     validator prices;
-    prices.range(ruvia::decimal("1.20"), "exact", "1.2", std::string_view("1.200"));
-    prices.range(ruvia::decimal("1.199999999999999999999999999"), "low", "1.2", "2");
-    prices.range(ruvia::decimal("1.200000000000000000000000001"), "high", "1", "1.2");
+    prices.value(ruvia::decimal("1.20"), "exact").between("1.2", std::string_view("1.200"));
+    prices.value(ruvia::decimal("1.199999999999999999999999999"), "low").between("1.2", "2");
+    prices.value(ruvia::decimal("1.200000000000000000000000001"), "high").between("1", "1.2");
     expect_issue_codes(prices, {"too_small", "too_big"});
 
     r_bad(bounded_value{0}, value_bound{1}, value_bound{10});
@@ -1319,16 +1394,14 @@ TEST(Ruvia, validator_patterns_diagnostics_utf8_truncation_and_value_semantics) 
     }
 
     bounded_pattern_rules pat;
-    validator vr, ok_bt, fail_bt;
     pat.set<"wide_class">(std::string(4096, 'b'));
-    ruvia::validate_model(pat, vr);
-    EXPECT_TRUE(vr.ok());
+    EXPECT_TRUE(ruvia::validate_model(pat).ok());
     pat.set<"wide_class">("ba");
-    ruvia::validate_model(pat, vr);
+    const auto vr = ruvia::validate_model(pat);
     pat.reset<"wide_class">().set<"backtracking">("aaab");
-    ruvia::validate_model(pat, ok_bt);
+    auto ok_bt = ruvia::validate_model(pat);
     pat.set<"backtracking">(std::string(4096, 'a'));
-    ruvia::validate_model(pat, fail_bt);
+    const auto fail_bt = ruvia::validate_model(pat);
     ASSERT_TRUE(vr.issues().size() == 1U && ok_bt.ok() && fail_bt.issues().size() == 1U);
     expect_issue(fail_bt.issues().front(), "backtracking", "pattern", "pattern match limit exceeded");
 
@@ -1365,10 +1438,12 @@ TEST(Ruvia, validator_patterns_diagnostics_utf8_truncation_and_value_semantics) 
         env.ensure<"items">().emplace_back().set<"value">(-1);
     }
     env.ensure<"boxed">().emplace_back().set<"value">(-2);
-    validator many;
-    ruvia::validate_model(env, many);
+    const auto many = ruvia::validate_model(env);
     ASSERT_EQ(many.issues().size(), 82U);
-    EXPECT_TRUE(many.issues().front().field() == "field_name_longer_than_small_string_storage" && many.issues()[1].field() == "items[0].value" && many.issues()[80].field() == "items[79].value" && many.issues().back().field() == "boxed[0].value");
+    EXPECT_EQ(many.issues().front().field(), "items[0].value");
+    EXPECT_EQ(many.issues()[79].field(), "items[79].value");
+    EXPECT_EQ(many.issues()[80].field(), "boxed[0].value");
+    EXPECT_EQ(many.issues().back().field(), "field_name_longer_than_small_string_storage");
 
     constexpr std::string_view pfx = "items[0].";
     const std::string f_pfx(ruvia::max_validation_text_bytes - pfx.size() - 1, 'x');
@@ -1415,11 +1490,18 @@ TEST(Ruvia, zero_copy_take_self_aliasing_append_nested_validator_skip_and_single
         EXPECT_EQ(ruvia::parse_json<nested_default_validated_parent>(body, opts).error().code(), parse_code::invalid_format) << body;
     }
     nested_default_validated_child manual;
-    manual.set<"id">(5);
-    validator manual_v;
-    EXPECT_NO_THROW(ruvia::validate_model(manual, manual_v));
+    manual.set<"id">(25);
+    EXPECT_TRUE(ruvia::validate_model(manual).ok());
+    EXPECT_EQ(manual.try_get<"limit">(), nullptr);
+    manual.set<"limit">(10);
+    const auto manual_v = ruvia::validate_model(manual);
+    ASSERT_EQ(manual_v.issues().size(), 1U);
+    expect_issue(manual_v.issues().front(), "id", "range", "id exceeds limit");
     const auto ok_parent = ruvia::parse_json<nested_default_validated_parent>(R"({"count":1,"child":{"id":5}})").value();
-    EXPECT_TRUE(ok_parent.get<"child">().get<"limit">() == 10 && ruvia::parse_json<nested_default_validated_parent>(R"({"count":1,"child":{"id":25}})").error().code() == parse_code::validation_failed);
+    EXPECT_EQ(ok_parent.get<"child">().get<"limit">(), 10);
+    expect_parse_issue(ruvia::parse_json<nested_default_validated_parent>(R"({"count":1,"child":{"id":25}})"), parse_code::validation_failed, "child.id", "range", "id exceeds limit");
+    expect_parse_issue(ruvia::parse_json<nested_default_validated_parent>(R"({"count":1,"items":[{"id":25}]})"), parse_code::validation_failed, "items[0].id", "range", "id exceeds limit");
+    expect_parse_issue(ruvia::parse_json<nested_default_validated_parent>(R"({"count":1,"by_key":{"a":{"id":25}}})"), parse_code::validation_failed, "by_key.a.id", "range", "id exceeds limit");
 
     // Required tagged_variant skips first alternative's RUVIA_INITIAL when empty/malformed/other-case.
     throwing_variant_initial_calls = 0;

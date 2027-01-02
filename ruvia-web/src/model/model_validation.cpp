@@ -157,20 +157,11 @@ bool is_email_like(std::string_view value) noexcept {
     return true;
 }
 
-model_issue_sink::model_issue_sink(validator& out) noexcept :
-    model_issue_sink(&out.issues_, nullptr, root_path_) {}
-
-model_issue_sink& model_issue_sink::add(std::string_view field, std::string_view code, std::string_view message) & {
-    const detail::model_path target(prefix_, field);
-    add_at_path(target, code, message);
-    return *this;
-}
-
-void model_issue_sink::add_at_path(const detail::model_path& path, std::string_view code, std::string_view message) {
-    if (issues_) {
-        issues_->push_back(path.make_issue(code, message));
+void validator::add_at_path(const detail::model_path& path, std::string_view code, std::string_view message) {
+    if (discard_) {
+        failed_ = true;
     } else {
-        *valid_flag_ = false;
+        issues_.push_back(path.make_issue(code, message));
     }
 }
 
@@ -196,7 +187,7 @@ validator& validator::operator=(validator&& other) noexcept {
 }
 
 validator& validator::add(std::string_view field, std::string_view code, std::string_view message) & {
-    issues_.push_back(validation_issue({.field_ = field, .code_ = code, .message_ = message}));
+    add_at_path(detail::model_path(*prefix_, field), code, message);
     return *this;
 }
 

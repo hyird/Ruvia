@@ -412,7 +412,10 @@ TEST(Ruvia, http_client_redirect_policy_retains_responses_and_resolves_empty_abs
 
 }  // namespace client_ref_core_tests
 
-RUVIA_MODEL(fluent_client_body_rule, RUVIA_REQUIRED_FIELD(body, std::string, RUVIA_MIN_BYTES(5, "body too short")));
+RUVIA_MODEL(fluent_client_body_rule, ruvia::validated, RUVIA_REQUIRED_FIELD(body, std::string));
+void validate(const fluent_client_body_rule& m, ruvia::validator& v) {
+    v.field<"body">(m).min_bytes(5, "body too short");
+}
 RUVIA_MODEL(fluent_client_missing_field, RUVIA_REQUIRED_FIELD(missing_field, std::string));
 RUVIA_MODEL(fluent_client_observation, RUVIA_REQUIRED_FIELD(method, std::string), RUVIA_REQUIRED_FIELD(body, std::string), RUVIA_REQUIRED_FIELD(query, std::string), RUVIA_REQUIRED_FIELD(single_header, std::string), RUVIA_REQUIRED_FIELD(span_header, std::string), RUVIA_REQUIRED_FIELD(authorization, std::string), RUVIA_REQUIRED_FIELD(proxy_authorization, std::string), RUVIA_REQUIRED_FIELD(cookie, std::string), RUVIA_REQUIRED_FIELD(content_type, std::string), RUVIA_REQUIRED_FIELD(authority, std::string));
 

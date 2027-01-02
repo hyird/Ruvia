@@ -160,15 +160,9 @@ struct model_naming_option final {
     static constexpr naming_convention convention = convention_value;
 };
 
-template <auto check_fn>
-struct model_validate_option final {
-    using ruvia_model_level_validate_marker_type = void;
+// Validation intent is part of the type, never inferred from lookup at a call site.
+struct validated final {
     using ruvia_model_level_option_marker_type = void;
-
-    template <typename model_type, typename sink_type>
-    static void invoke(const model_type& model_value, sink_type& sink) {
-        check_fn(model_value, sink);
-    }
 };
 
 }  // namespace ruvia
@@ -244,12 +238,6 @@ template <typename item_type>
     return requires { typename unwrapped_type::ruvia_model_level_naming_marker_type; };
 }
 
-template <typename item_type>
-[[nodiscard]] constexpr bool is_model_level_validate() noexcept {
-    using unwrapped_type = std::remove_cvref_t<item_type>;
-    return requires { typename unwrapped_type::ruvia_model_level_validate_marker_type; };
-}
-
 template <typename... descriptor_types>
 struct model_schema final {};
 
@@ -262,11 +250,6 @@ struct model_access final {
     template <typename model_type>
     [[nodiscard]] static constexpr auto schema() noexcept {
         return typename std::remove_cvref_t<model_type>::ruvia_model_schema_type{};
-    }
-
-    template <typename model_type>
-    [[nodiscard]] static constexpr auto model_validators() noexcept {
-        return typename std::remove_cvref_t<model_type>::ruvia_model_validators_type{};
     }
 
     template <std::size_t index, typename model_type>
@@ -330,13 +313,18 @@ constexpr void visit_model_fields_impl(model_type& model, model_schema<descripto
     visit_model_fields_impl(model, schema, visitor, std::index_sequence_for<descriptor_types...>{});
 }
 
-template <typename model_type, typename... validator_option_types>
-void run_model_level_validators(const model_type& model_value, const model_path& prefix, ::ruvia::model_issue_sink& sink, std::tuple<validator_option_types...>) {
-    if constexpr (sizeof...(validator_option_types) > 0) {
-        auto scoped = model_issue_sink_access::scoped(sink, prefix);
-        (validator_option_types::invoke(model_value, scoped), ...);
-    }
-}
+// Ordinary lookup stops here. Only a better ADL candidate can satisfy the contract.
+template <typename model_type>
+void validate(const model_type&, validator&) = delete;
+
+// A by-value validator would silently lose all diagnostics. Reject overloads
+// callable with a const sink as well as conversions caught by the deleted fallback.
+template <typename model_type>
+concept has_model_validation = requires(const model_type& model, validator& out) {
+    { validate(model, out) } -> std::same_as<void>;
+} && !requires(const model_type& model, const validator& out) {
+    validate(model, out);
+};
 
 }  // namespace ruvia::detail
 
@@ -383,7 +371,7 @@ inline constexpr bool contains_model_property<kind, model_type, ancestors...> = 
                 return true;
             } else if constexpr (kind == model_property::defaults && (fields::options_type::has_default || ...)) {
                 return true;
-            } else if constexpr (kind == model_property::rules && ((fields::has_field_rules || ...) || std::tuple_size_v<typename model_type::ruvia_model_validators_type> != 0)) {
+            } else if constexpr (kind == model_property::rules && model_type::ruvia_validated) {
                 return true;
             } else {
                 return (contains_model_property<kind, std::remove_cvref_t<typename fields::value_type>, ancestors..., model_type> || ...);
@@ -393,53 +381,55 @@ inline constexpr bool contains_model_property<kind, model_type, ancestors...> = 
 }();
 
 struct model_validation_access final {
-    template <typename model_type>
-    static void validate_model(const model_type& value, validator& out) {
-        model_issue_sink sink(out);
-        const model_path root;
-        (void)walk<model_property::required_fields>(value, root, sink);
-        (void)walk<model_property::rules>(value, root, sink);
+    template <typename value_type>
+    [[nodiscard]] static validator inspect(const value_type& value) {
+        validator out;
+        (void)finish(value, out);
+        return out;
     }
 
     template <typename value_type>
     [[nodiscard]] static bool finish(value_type& value, std::vector<validation_issue>& issues) {
-        const model_path root;
-        model_issue_sink sink(&issues, nullptr, root);
-        return finish(value, sink, issues.empty());
+        validator out;
+        out.issues_ = std::move(issues);
+        const bool valid = finish(value, out);
+        issues = std::move(out.issues_);
+        return valid;
     }
 
     template <typename value_type>
     [[nodiscard]] static bool finish(value_type& value) {
-        const model_path root;
-        bool valid = true;
-        model_issue_sink sink(nullptr, &valid, root);
-        return finish(value, sink, true) && valid;
+        validator out;
+        out.discard_ = true;
+        return finish(value, out) && out.ok();
     }
 
 private:
-    // Structural diagnostics may augment decoding errors. No application callback
-    // runs until the complete input, including siblings and quotas, was accepted.
+    // No providers or callbacks until the entire wire input is structurally valid.
+    // Manual inspection is read-only: it checks the object as supplied.
     template <typename value_type>
-    [[nodiscard]] static bool finish(value_type& value, model_issue_sink& sink, bool decoded) {
+    [[nodiscard]] static bool finish(value_type& value, validator& out) {
         const model_path root;
-        if (!walk<model_property::required_fields>(std::as_const(value), root, sink) || !decoded) {
+        if (!walk<model_property::required_fields>(std::as_const(value), root, out) || !out.ok()) {
             return false;
         }
-        if (!walk<model_property::defaults>(value, root, sink)) {
-            return false;
+        if constexpr (!std::is_const_v<value_type>) {
+            if (!walk<model_property::defaults>(value, root, out)) {
+                return false;
+            }
         }
-        (void)walk<model_property::rules>(std::as_const(value), root, sink);
+        (void)walk<model_property::rules>(std::as_const(value), root, out);
         return true;
     }
 
-    // Rules report through the sink. Their return value instead propagates
-    // whether a model-level callback can safely read every guaranteed field.
+    // Rules report through the validator. The return value propagates whether
+    // the parent callback can safely read every guaranteed field.
     template <model_property phase, bool check_access, typename value_type>
     static constexpr bool participates = contains_model_property<phase, value_type> ||
-        (check_access && (contains_model_property<model_property::required_fields, value_type> || contains_model_property<model_property::defaults, value_type>));
+        (check_access && contains_model_property<model_property::defaults, value_type>);
 
     template <model_property phase, bool check_access = false, typename value_type>
-    [[nodiscard]] static bool walk(value_type& value, const model_path& path, model_issue_sink& sink) {
+    [[nodiscard]] static bool walk(value_type& value, const model_path& path, validator& sink) {
         using type = std::remove_cvref_t<value_type>;
         if constexpr (!participates<phase, check_access, type>) {
             return true;
@@ -473,9 +463,9 @@ private:
     }
 
     template <model_property phase, bool check_access, typename model_type>
-    [[nodiscard]] static bool visit_fields(model_type& value, const model_path& prefix, model_issue_sink& sink) {
-        constexpr bool has_validators = std::tuple_size_v<typename std::remove_cvref_t<model_type>::ruvia_model_validators_type> != 0;
-        constexpr bool require_ready = phase == model_property::rules && (check_access || has_validators);
+    [[nodiscard]] static bool visit_fields(model_type& value, const model_path& prefix, validator& sink) {
+        constexpr bool invoke = phase == model_property::rules && model_type::ruvia_validated;
+        constexpr bool require_ready = phase == model_property::rules && (check_access || invoke);
         bool valid = true;
         visit_model_fields(value, [&](const auto& descriptor, auto& slot) {
             using field = std::remove_cvref_t<decltype(descriptor)>;
@@ -502,31 +492,24 @@ private:
                     return;
                 }
             }
-            if constexpr (require_ready && (field::required || field::guaranteed_value)) {
+            if constexpr (require_ready && field::options_type::has_default && field::guaranteed_value) {
                 if (!slot.has_value() && !slot.is_null()) {
                     valid = false;
                 }
             }
-            constexpr bool check_field = phase == model_property::rules && field::has_field_rules;
-            constexpr bool descend = participates<phase, require_ready, child>;
-            if constexpr (check_field || descend) {
-                if (!slot.has_value()) {
-                    return;
-                }
-                const model_path path(prefix, slot.wire_name());
-                if constexpr (check_field) {
-                    typename field::rules_type{}.validate(*slot.value(), path, sink);
-                }
-                if constexpr (descend) {
-                    if (!walk<phase, require_ready>(slot.stored_value(), path, sink)) {
-                        valid = false;
-                    }
+            if constexpr (participates<phase, require_ready, child>) {
+                if (slot.has_value() && !walk<phase, require_ready>(slot.stored_value(), model_path(prefix, slot.wire_name()), sink)) {
+                    valid = false;
                 }
             }
         });
-        if constexpr (phase == model_property::rules && has_validators) {
+        if constexpr (invoke) {
+            static_assert(has_model_validation<model_type>, "ruvia::validated requires void validate(const Model&, ruvia::validator&) declared alongside the model");
             if (valid) {
-                run_model_level_validators(value, prefix, sink, model_access::model_validators<model_type>());
+                // The validator is local to finish(); a throwing callback unwinds it.
+                sink.prefix_ = &prefix;
+                validate(std::as_const(value), sink);
+                sink.prefix_ = &validator::root_;
             }
         }
         return valid;
@@ -1046,28 +1029,6 @@ private:
 
 namespace ruvia::detail {
 
-template <typename t_type>
-using field_option_tuple_type = std::conditional_t<is_model_option<t_type>(), std::tuple<t_type>, std::tuple<>>;
-
-template <typename t_type>
-using field_rule_tuple_type = std::conditional_t<validation_rule<t_type>, std::tuple<t_type>, std::tuple<>>;
-
-template <typename tuple_type>
-struct tuple_model_options;
-
-template <typename... ts_type>
-struct tuple_model_options<std::tuple<ts_type...>> final {
-    using type = model_options<ts_type...>;
-};
-
-template <typename tuple_type>
-struct tuple_rules;
-
-template <typename... ts_type>
-struct tuple_rules<std::tuple<ts_type...>> final {
-    using type = rules<ts_type...>;
-};
-
 template <fixed_string fallback>
 [[nodiscard]] consteval auto resolve_field_wire_name() {
     return fallback;
@@ -1089,13 +1050,11 @@ namespace ruvia {
 // Shared base of required_field / optional_field; all members are static schema metadata.
 template <bool is_required, fixed_string field_source_name, typename field_value_type, typename... item_types>
 class field_descriptor {
-    static_assert(((detail::is_model_option<item_types>() || validation_rule<item_types>) && ... && true),
-        "required_field/optional_field (RUVIA_REQUIRED_FIELD/RUVIA_OPTIONAL_FIELD) accept field options and validation rules");
+    static_assert((detail::is_model_option<item_types>() && ...), "model fields accept only field options; declare business rules in validate");
 
 public:
     using value_type = field_value_type;
-    using options_type = typename detail::tuple_model_options<decltype(std::tuple_cat(std::tuple<>{}, std::declval<detail::field_option_tuple_type<item_types>>()...))>::type;
-    using rules_type = typename detail::tuple_rules<decltype(std::tuple_cat(std::tuple<>{}, std::declval<detail::field_rule_tuple_type<item_types>>()...))>::type;
+    using options_type = detail::model_options<item_types...>;
 
     static constexpr auto source_name = field_source_name;
     static constexpr bool explicit_wire = (detail::is_wire_name_option<item_types>() || ... || false);
@@ -1116,9 +1075,6 @@ public:
     static constexpr bool required = is_required;
     static constexpr bool nullable = options_type::nullable;
     static constexpr bool guaranteed_value = (is_required || options_type::has_default) && !options_type::nullable;
-    static constexpr bool has_field_rules = !std::is_same_v<rules_type, detail::rules<>>;
-
-    static_assert(!has_field_rules || !(detail::is_ruvia_json_value<field_value_type> || detail::is_ruvia_json_object<field_value_type>), "json_value/json_object are dynamic content, not typed field validation schemas");
 };
 
 template <fixed_string field_name, typename field_value_type, typename... item_types>
@@ -1138,9 +1094,6 @@ template <typename item_type>
 
 template <typename item_type>
 using model_descriptor_tuple_type = std::conditional_t<is_field_descriptor<item_type>(), std::tuple<item_type>, std::tuple<>>;
-
-template <typename item_type>
-using model_validator_tuple_type = std::conditional_t<is_model_level_validate<item_type>(), std::tuple<item_type>, std::tuple<>>;
 
 template <typename item_type>
 using model_level_option_tuple_type = std::conditional_t<is_model_level_option<item_type>(), std::tuple<item_type>, std::tuple<>>;
@@ -1181,7 +1134,6 @@ struct extract_model_schema final {
     static constexpr naming_convention naming = resolve_naming();
     using descriptors_tuple = decltype(std::tuple_cat(std::tuple<>{}, std::declval<model_descriptor_tuple_type<item_types>>()...));
     using schema_type = typename tuple_to_model_schema<descriptors_tuple>::type;
-    using validators_tuple = decltype(std::tuple_cat(std::tuple<>{}, std::declval<model_validator_tuple_type<item_types>>()...));
     using model_options_tuple = decltype(std::tuple_cat(std::tuple<>{}, std::declval<model_level_option_tuple_type<item_types>>()...));
     using extensions_tuple = decltype(std::tuple_cat(std::tuple<>{}, std::declval<model_extension_tuple_type<item_types>>()...));
 };
@@ -1759,7 +1711,8 @@ class model_base {
 public:
     static constexpr naming_convention ruvia_model_naming = extracted_type::naming;
     using ruvia_model_schema_type = typename extracted_type::schema_type;
-    using ruvia_model_validators_type = typename extracted_type::validators_tuple;
+    static_assert((std::size_t{std::same_as<item_types, validated>} + ... + 0) <= 1, "duplicate ruvia::validated");
+    static constexpr bool ruvia_validated = (std::same_as<item_types, validated> || ...);
     using ruvia_model_options_type = typename extracted_type::model_options_tuple;
     using ruvia_model_extensions_type = typename extracted_type::extensions_tuple;
 
@@ -1998,9 +1951,18 @@ private:
     [[no_unique_address]] extension_storage_type extensions_{};
 };
 
+template <fixed_string name, ruvia_model model_type>
+auto validator::field(const model_type& model) & {
+    constexpr auto index = []<typename... fields>(detail::model_schema<fields...>) {
+        return detail::model_field_index<name, fields...>();
+    }(detail::model_access::schema<model_type>());
+    const auto slot = detail::model_access::slot<index>(model);
+    return detail::validation_field<typename decltype(slot)::value_type>(*this, slot.value(), *prefix_, slot.wire_name());
+}
+
 template <ruvia_model model_type>
-void validate_model(const model_type& model, validator& out) {
-    detail::model_validation_access::validate_model(model, out);
+[[nodiscard]] validator validate_model(const model_type& model) {
+    return detail::model_validation_access::inspect(model);
 }
 
 namespace detail {
@@ -2078,9 +2040,7 @@ template <std::size_t n>
 #define RUVIA_ALIAS(...) ::ruvia::field_aliases<__VA_ARGS__>
 
 // Model-level options inside RUVIA_MODEL(...).
-// `fn` must be an external-linkage function or structural callable (no anonymous lambda NTTP).
 #define RUVIA_MODEL_NAMING(convention) ::ruvia::model_naming_option<convention>
-#define RUVIA_MODEL_VALIDATE(fn) ::ruvia::model_validate_option<(fn)>
 
 // Field declarations.
 #define RUVIA_REQUIRED_FIELD(field, type, ...) ::ruvia::required_field<::ruvia::fixed_string{#field}, type __VA_OPT__(, ) __VA_ARGS__>

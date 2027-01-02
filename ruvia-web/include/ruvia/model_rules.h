@@ -1,11 +1,13 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <compare>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <initializer_list>
 #include <limits>
 #include <memory>
@@ -97,16 +99,6 @@ template <typename left_type, typename right_type>
     } else {
         return validation_less(right, left);
     }
-}
-
-template <typename left_type, typename right_type>
-[[nodiscard]] bool validation_less_equal(const left_type& left, const right_type& right) {
-    return !validation_greater(left, right);
-}
-
-template <typename left_type, typename right_type>
-[[nodiscard]] bool validation_greater_equal(const left_type& left, const right_type& right) {
-    return !validation_less(left, right);
 }
 
 struct model_validation_access;
@@ -396,9 +388,9 @@ struct compiled_pattern_plan final {
     static constexpr std::size_t capacity = pattern.view().size() < max_pattern_bytes ? pattern.view().size() : max_pattern_bytes;
     static constexpr auto value = compile_pattern_plan<capacity>(pattern.view());
     static_assert(value.valid_,
-        "matches_pattern / pattern_rule (RUVIA_PATTERN) support only anchored patterns using literals, '.', character classes, \\d, \\w, \\s, and '*', '+', '?'. "
+        "matches_pattern supports only anchored patterns using literals, '.', character classes, \\d, \\w, \\s, and '*', '+', '?'. "
         "Escaped letters and digits other than \\d, \\w, \\s (such as \\n or \\D) are unsupported. "
-        "Ranges require ordered single-character endpoints. Use custom_rule (RUVIA_CUSTOM) for other matching logic.");
+        "Ranges require ordered single-character endpoints. Use custom() for other matching logic.");
 };
 
 inline constexpr std::size_t max_pattern_match_steps = 1'000'000;
@@ -427,8 +419,6 @@ template <typename t_type>
 template <typename t_type>
 inline constexpr bool is_rule_text = detail::is_model_text<t_type> || std::is_convertible_v<const std::remove_cvref_t<t_type>&, std::string_view>;
 
-// D4: min_rule / max_rule apply to numbers, bytes, arrays, and maps.
-// Strings use explicit min_bytes_rule / max_bytes_rule or min_chars_rule / max_chars_rule.
 template <typename t_type>
 [[nodiscard]] constexpr bool model_has_container_size_rule() noexcept {
     using value_type = std::remove_cvref_t<t_type>;
@@ -436,87 +426,20 @@ template <typename t_type>
         (model_output_traits<value_type>::value && requires(const value_type& value) { value.size(); value.empty(); });
 }
 
-template <typename t_type>
-[[nodiscard]] constexpr bool model_has_number_rule() noexcept {
-    using value_type = std::remove_cvref_t<t_type>;
-    return (detail::is_model_scalar<value_type> && !std::is_same_v<value_type, bool>) || detail::is_ruvia_decimal<value_type>;
-}
+template <typename value_type, typename bound_type>
+concept validation_bound =
+    (model_has_container_size_rule<value_type>() && std::integral<bound_type> && !std::same_as<bound_type, bool>) ||
+    (is_ruvia_decimal<value_type> && (is_ruvia_decimal<bound_type> || is_model_integer<bound_type> || std::convertible_to<const bound_type&, std::string_view>)) ||
+    (is_validation_number<value_type> && !is_ruvia_decimal<value_type> && is_validation_number<bound_type> &&
+        (!is_ruvia_decimal<bound_type> || is_model_integer<value_type>)) ||
+    (!is_validation_number<value_type> && !is_rule_text<value_type> && !model_has_container_size_rule<value_type>() &&
+        !std::same_as<value_type, bool> && requires(const value_type& value, const bound_type& bound) {
+            { value < bound } -> std::convertible_to<bool>;
+            { value > bound } -> std::convertible_to<bool>;
+        });
 
-template <auto bound_type>
-[[nodiscard]] consteval bool valid_model_size_bound() {
-    if constexpr (std::is_integral_v<decltype(bound_type)> && !std::is_same_v<decltype(bound_type), bool>) {
-        return std::in_range<std::size_t>(+bound_type);
-    } else {
-        return false;
-    }
-}
-
-template <auto bound_type, typename value_type, typename compare_type>
-[[nodiscard]] bool beyond_model_bound(const value_type& value, compare_type beyond) {
-    static_assert(!detail::is_model_text<value_type>, "min_rule/max_rule (RUVIA_MIN/RUVIA_MAX) do not accept std::string or ruvia::model_string_view; use min_bytes_rule/max_bytes_rule or min_chars_rule/max_chars_rule");
-    if constexpr (model_has_container_size_rule<value_type>()) {
-        static_assert(valid_model_size_bound<bound_type>(), "container size rules require a nonnegative integral bound representable as size_t");
-        return beyond(model_size(value), bound_type);
-    } else if constexpr (model_has_number_rule<value_type>()) {
-        if constexpr (std::is_integral_v<std::remove_cvref_t<value_type>>) {
-            static_assert(std::is_integral_v<decltype(bound_type)> && !std::is_same_v<decltype(bound_type), bool>, "integer values require an integral bound");
-        }
-        if constexpr (detail::is_ruvia_decimal<value_type> && requires { bound_type.view(); }) {
-            return beyond(value, decimal(bound_type.view()));
-        } else {
-            return beyond(value, bound_type);
-        }
-    } else {
-        static_assert(detail::always_false<value_type>, "min_rule/max_rule (RUVIA_MIN/RUVIA_MAX) require a numeric, bytes, array, or map value");
-    }
-}
-
-template <auto bound_type, typename value_type, typename compare_type>
-[[nodiscard]] bool beyond_strict_number_bound(const value_type& value, compare_type beyond) {
-    static_assert(model_has_number_rule<value_type>(), "gt_rule/lt_rule (RUVIA_GT/RUVIA_LT) require a numeric value");
-    if constexpr (std::is_integral_v<std::remove_cvref_t<value_type>>) {
-        static_assert(std::is_integral_v<decltype(bound_type)> && !std::is_same_v<decltype(bound_type), bool>, "integer values require an integral bound");
-    }
-    if constexpr (detail::is_ruvia_decimal<value_type> && requires { bound_type.view(); }) {
-        return beyond(value, decimal(bound_type.view()));
-    } else {
-        return beyond(value, bound_type);
-    }
-}
-
-// Calls `visitor(element, segment)` for each array index or map key until it returns false.
-template <typename value_type, typename visitor_type>
-[[nodiscard]] bool visit_rule_elements(const value_type& value, visitor_type& visitor) {
-    if constexpr (detail::is_model_sequence<value_type>) {
-        std::size_t index = 0;
-        for (const auto& element : value) {
-            if constexpr (is_optional_v<typename value_type::value_type>) {
-                if (element && !visitor(*element, index)) {
-                    return false;
-                }
-            } else if (!visitor(element, index)) {
-                return false;
-            }
-            ++index;
-        }
-        return true;
-    } else if constexpr (detail::is_ruvia_map<value_type>) {
-        for (const auto& entry : value) {
-            if (!visitor(entry.value_, entry.key_.view())) {
-                return false;
-            }
-        }
-        return true;
-    } else {
-        static_assert(detail::always_false<value_type>, "each_rule (RUVIA_EACH) requires a model sequence or map");
-    }
-}
-
-template <typename t_type>
-concept optional_like_validation_input = requires(const t_type& value) {
-    static_cast<bool>(value);
-    *value;
-};
+template <typename value_type>
+class validation_field;
 
 }  // namespace ruvia::detail
 
@@ -534,383 +457,13 @@ template <fixed_string pattern>
     return detail::match_pattern_atoms(std::span<const detail::pattern_atom>(plan.atoms_.data(), plan.count_), value);
 }
 
-template <typename... inner_rule_types>
-struct each_rule;
-
-namespace detail {
-
-template <typename rule_type>
-inline constexpr bool is_each_rule = false;
-
-template <typename... inner_rule_types>
-inline constexpr bool is_each_rule<each_rule<inner_rule_types...>> = true;
-
-}  // namespace detail
-
-// A leaf rule is a stateless type with static `code`, `message`, and `accepts(value)`;
-// `each_rule` applies leaf or nested rules to every container element.
-template <typename rule_type>
-concept validation_rule = std::is_empty_v<rule_type> && (requires { typename rule_type::ruvia_each_rule_marker_type; } || requires {
-    { rule_type::code } -> std::convertible_to<std::string_view>;
-    { rule_type::message } -> std::convertible_to<std::string_view>;
-});
-
-template <auto bound, fixed_string error_message>
-struct min_rule final {
-    static constexpr std::string_view code = "too_small";
-    static constexpr std::string_view message = error_message.view();
-
-    template <typename value_type>
-    [[nodiscard]] static bool accepts(const value_type& value) {
-        return !detail::beyond_model_bound<bound>(value, [](const auto& left, const auto& right) {
-            return detail::validation_less(left, right);
-        });
-    }
-};
-
-template <auto bound, fixed_string error_message>
-struct max_rule final {
-    static constexpr std::string_view code = "too_big";
-    static constexpr std::string_view message = error_message.view();
-
-    template <typename value_type>
-    [[nodiscard]] static bool accepts(const value_type& value) {
-        return !detail::beyond_model_bound<bound>(value, [](const auto& left, const auto& right) {
-            return detail::validation_greater(left, right);
-        });
-    }
-};
-
-template <auto bound, fixed_string error_message>
-struct gt_rule final {
-    static constexpr std::string_view code = "too_small";
-    static constexpr std::string_view message = error_message.view();
-
-    template <typename value_type>
-    [[nodiscard]] static bool accepts(const value_type& value) {
-        return !detail::beyond_strict_number_bound<bound>(value, [](const auto& left, const auto& right) {
-            return detail::validation_less_equal(left, right);
-        });
-    }
-};
-
-template <auto bound, fixed_string error_message>
-struct lt_rule final {
-    static constexpr std::string_view code = "too_big";
-    static constexpr std::string_view message = error_message.view();
-
-    template <typename value_type>
-    [[nodiscard]] static bool accepts(const value_type& value) {
-        return !detail::beyond_strict_number_bound<bound>(value, [](const auto& left, const auto& right) {
-            return detail::validation_greater_equal(left, right);
-        });
-    }
-};
-
-template <std::size_t bound, fixed_string error_message>
-struct min_bytes_rule final {
-    static constexpr std::string_view code = "too_small";
-    static constexpr std::string_view message = error_message.view();
-
-    template <typename value_type>
-    [[nodiscard]] static bool accepts(const value_type& value) {
-        static_assert(detail::is_rule_text<value_type> || detail::is_ruvia_bytes<value_type>, "min_bytes_rule (RUVIA_MIN_BYTES) requires text or std::vector<std::byte>");
-        if constexpr (detail::is_ruvia_bytes<value_type>) {
-            return value.size() >= bound;
-        } else {
-            return detail::model_text_view(value).size() >= bound;
-        }
-    }
-};
-
-template <std::size_t bound, fixed_string error_message>
-struct max_bytes_rule final {
-    static constexpr std::string_view code = "too_big";
-    static constexpr std::string_view message = error_message.view();
-
-    template <typename value_type>
-    [[nodiscard]] static bool accepts(const value_type& value) {
-        static_assert(detail::is_rule_text<value_type> || detail::is_ruvia_bytes<value_type>, "max_bytes_rule (RUVIA_MAX_BYTES) requires text or std::vector<std::byte>");
-        if constexpr (detail::is_ruvia_bytes<value_type>) {
-            return value.size() <= bound;
-        } else {
-            return detail::model_text_view(value).size() <= bound;
-        }
-    }
-};
-
-template <std::size_t bound, fixed_string error_message>
-struct min_chars_rule final {
-    static constexpr std::string_view code = "too_small";
-    static constexpr std::string_view message = error_message.view();
-
-    template <typename value_type>
-    [[nodiscard]] static bool accepts(const value_type& value) {
-        static_assert(detail::is_rule_text<value_type>, "min_chars_rule (RUVIA_MIN_CHARS) requires text");
-        return utf8_codepoint_count(detail::model_text_view(value)) >= bound;
-    }
-};
-
-template <std::size_t bound, fixed_string error_message>
-struct max_chars_rule final {
-    static constexpr std::string_view code = "too_big";
-    static constexpr std::string_view message = error_message.view();
-
-    template <typename value_type>
-    [[nodiscard]] static bool accepts(const value_type& value) {
-        static_assert(detail::is_rule_text<value_type>, "max_chars_rule (RUVIA_MAX_CHARS) requires text");
-        return utf8_codepoint_count(detail::model_text_view(value)) <= bound;
-    }
-};
-
-template <fixed_string error_message>
-struct not_empty_rule final {
-    static constexpr std::string_view code = "empty";
-    static constexpr std::string_view message = error_message.view();
-
-    template <typename value_type>
-    [[nodiscard]] static bool accepts(const value_type& value) {
-        if constexpr (detail::is_rule_text<value_type>) {
-            return !detail::model_text_view(value).empty();
-        } else {
-            static_assert(detail::model_has_container_size_rule<value_type>(), "not_empty_rule (RUVIA_NOT_EMPTY) requires text, bytes, array, or map");
-            return !value.empty();
-        }
-    }
-};
-
-template <fixed_string error_message>
-struct uuid_rule final {
-    static constexpr std::string_view code = "uuid";
-    static constexpr std::string_view message = error_message.view();
-
-    template <typename value_type>
-    [[nodiscard]] static bool accepts(const value_type& value) {
-        static_assert(detail::is_rule_text<value_type>, "uuid_rule (RUVIA_UUID) requires text (or use ruvia::uuid as the field type)");
-        return uuid::try_parse(detail::model_text_view(value)).has_value();
-    }
-};
-
-template <fixed_string error_message, fixed_string... values>
-struct one_of_rule final {
-    static constexpr std::string_view code = "one_of";
-    static constexpr std::string_view message = error_message.view();
-
-    template <typename value_type>
-    [[nodiscard]] static bool accepts(const value_type& value) {
-        const auto actual = detail::model_text_view(value);
-        return ((actual == values.view()) || ...);
-    }
-};
-
-template <fixed_string error_message>
-struct email_rule final {
-    static constexpr std::string_view code = "email";
-    static constexpr std::string_view message = error_message.view();
-
-    template <typename value_type>
-    [[nodiscard]] static bool accepts(const value_type& value) {
-        return is_email_like(detail::model_text_view(value));
-    }
-};
-
-template <fixed_string pattern, fixed_string error_message>
-struct pattern_rule final {
-private:
-    static_assert(detail::compiled_pattern_plan<pattern>::value.valid_, "pattern_rule (RUVIA_PATTERN) requires a valid pattern");
-
-public:
-    static constexpr std::string_view code = "pattern";
-    static constexpr std::string_view message = error_message.view();
-
-    template <typename value_type>
-    [[nodiscard]] static bool accepts(const value_type& value) {
-        return matches_pattern<pattern>(detail::model_text_view(value));
-    }
-};
-
-template <auto predicate, fixed_string error_message>
-struct custom_rule final {
-    static constexpr std::string_view code = "custom";
-    static constexpr std::string_view message = error_message.view();
-
-    template <typename value_type>
-    [[nodiscard]] static bool accepts(const value_type& value) {
-        return predicate(value);
-    }
-};
-
-template <typename... inner_rule_types>
-struct each_rule final {
-    using ruvia_each_rule_marker_type = void;
-    static_assert((validation_rule<inner_rule_types> && ... && true), "each_rule (RUVIA_EACH) arguments must be validation rules");
-
-    template <typename value_type>
-    [[nodiscard]] static bool accepts(const value_type& value) {
-        auto element_accepted = [](const auto& element, const auto&) {
-            return (inner_rule_types::accepts(element) && ... && true);
-        };
-        return detail::visit_rule_elements(value, element_accepted);
-    }
-};
-
-namespace detail {
-
-// Single application path shared by field descriptors and validator::check.
-#if defined(_MSC_VER)
-#pragma warning(push)
-// A rule that holds for every value of a field's type leaves the report
-// unreachable once inlined; MSVC then warns on otherwise valid models.
-#pragma warning(disable : 4702)
-#endif
-template <typename value_type, typename sink_type, validation_rule rule_type>
-    requires(!is_each_rule<rule_type>)
-void apply_validation_rule(const value_type& value, const model_path& path, sink_type& sink, rule_type) {
-    if (!rule_type::accepts(value)) {
-        sink.add_at_path(path, rule_type::code, rule_type::message);
-    }
-}
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
-
-template <typename value_type, typename sink_type, typename... inner_rule_types>
-void apply_validation_rule(const value_type& value, const model_path& path, sink_type& sink, each_rule<inner_rule_types...>) {
-    auto apply_to_element = [&path, &sink](const auto& element, const auto& segment) {
-        const model_path element_path(path, segment);
-        (apply_validation_rule(element, element_path, sink, inner_rule_types{}), ...);
-        return true;
-    };
-    (void)visit_rule_elements(value, apply_to_element);
-}
-
-template <typename... rule_types>
-class rules final {
-public:
-    constexpr rules() noexcept {
-        static_assert((validation_rule<rule_types> && ... && true), "invalid field validation rule");
-    }
-
-    template <typename value_type, typename sink_type>
-    void validate(const value_type& value, const model_path& path, sink_type& sink) const {
-        (apply_validation_rule(value, path, sink, rule_types{}), ...);
-    }
-};
-
-struct model_issue_sink_access;
-
-}  // namespace detail
-
-class validator;
-
-class model_issue_sink final {
-public:
-    explicit model_issue_sink(validator& out RUVIA_LIFETIMEBOUND) noexcept;
-
-    model_issue_sink(const model_issue_sink&) = delete;
-    model_issue_sink& operator=(const model_issue_sink&) = delete;
-    model_issue_sink(model_issue_sink&&) = delete;
-    model_issue_sink& operator=(model_issue_sink&&) = delete;
-    ~model_issue_sink() = default;
-
-    model_issue_sink& add(std::string_view field, std::string_view code, std::string_view message) & RUVIA_LIFETIMEBOUND;
-
-    template <typename optional_type>
-    model_issue_sink& required(const optional_type& value, std::string_view field, std::string_view message = "is required") & RUVIA_LIFETIMEBOUND {
-        if (!value) {
-            add(field, "required", message);
-        }
-        return *this;
-    }
-
-    template <typename value_or_optional_type, typename min_type, typename max_type>
-    model_issue_sink& range(const value_or_optional_type& value, std::string_view field, min_type min_value, max_type max_value, std::string_view message = "is out of range") & RUVIA_LIFETIMEBOUND {
-        if constexpr (detail::optional_like_validation_input<value_or_optional_type>) {
-            if (value) {
-                check_range_value(*value, field, min_value, max_value, message);
-            }
-        } else {
-            check_range_value(value, field, min_value, max_value, message);
-        }
-        return *this;
-    }
-
-    template <typename value_or_optional_type>
-    model_issue_sink& one_of(const value_or_optional_type& value, std::string_view field, std::initializer_list<std::string_view> allowed, std::string_view message = "is not allowed") & RUVIA_LIFETIMEBOUND {
-        if constexpr (detail::optional_like_validation_input<value_or_optional_type>) {
-            if (value) {
-                check_one_of_value(*value, field, allowed, message);
-            }
-        } else {
-            check_one_of_value(value, field, allowed, message);
-        }
-        return *this;
-    }
-
-    template <typename value_or_optional_type, validation_rule... rule_types>
-    model_issue_sink& check(const value_or_optional_type& value, std::string_view field, rule_types...) & RUVIA_LIFETIMEBOUND {
-        if constexpr (detail::optional_like_validation_input<value_or_optional_type>) {
-            if (value) {
-                const detail::model_path path(prefix_, field);
-                (detail::apply_validation_rule(*value, path, *this, rule_types{}), ...);
-            }
-        } else {
-            const detail::model_path path(prefix_, field);
-            (detail::apply_validation_rule(value, path, *this, rule_types{}), ...);
-        }
-        return *this;
-    }
-
-private:
-    friend class validator;
-    friend struct detail::model_validation_access;
-    friend struct detail::model_issue_sink_access;
-    template <typename v_type, typename s_type, validation_rule r_type>
-        requires(!detail::is_each_rule<r_type>)
-    friend void detail::apply_validation_rule(const v_type&, const detail::model_path&, s_type&, r_type);
-    template <typename v_type, typename s_type, typename... inner_types>
-    friend void detail::apply_validation_rule(const v_type&, const detail::model_path&, s_type&, each_rule<inner_types...>);
-
-    static constexpr detail::model_path root_path_{};
-
-    model_issue_sink(std::vector<validation_issue>* issues, bool* valid_flag, const detail::model_path& prefix) noexcept :
-        issues_(issues),
-        valid_flag_(valid_flag),
-        prefix_(prefix) {}
-
-    template <typename actual_type, typename min_type, typename max_type>
-    void check_range_value(const actual_type& actual, std::string_view field, const min_type& min_value, const max_type& max_value, std::string_view message) {
-        if (detail::validation_less(actual, min_value)) {
-            add(field, "too_small", message);
-        } else if (detail::validation_greater(actual, max_value)) {
-            add(field, "too_big", message);
-        }
-    }
-
-    template <typename actual_type>
-    void check_one_of_value(const actual_type& actual_value, std::string_view field, std::initializer_list<std::string_view> allowed, std::string_view message) {
-        const auto actual = detail::model_text_view(actual_value);
-        for (const auto option : allowed) {
-            if (actual == option) {
-                return;
-            }
-        }
-        add(field, "one_of", message);
-    }
-
-    void add_at_path(const detail::model_path& path, std::string_view code, std::string_view message);
-
-    std::vector<validation_issue>* issues_;
-    bool* valid_flag_;
-    const detail::model_path& prefix_;
-};
-
 class validator final {
 public:
     using issue_list_type = std::vector<validation_issue>;
 
     validator() noexcept = default;
-    validator(const validator&) = default;
+    validator(const validator& other) :
+        issues_(other.issues_) {}
     validator& operator=(const validator& other);
     validator(validator&& other) noexcept;
     validator& operator=(validator&& other) noexcept;
@@ -918,38 +471,14 @@ public:
 
     validator& add(std::string_view field, std::string_view code, std::string_view message) & RUVIA_LIFETIMEBOUND;
 
-    template <typename optional_type>
-    validator& required(const optional_type& value, std::string_view field, std::string_view message = "is required") & RUVIA_LIFETIMEBOUND {
-        if (!value) {
-            add(field, "required", message);
-        }
-        return *this;
-    }
+    template <fixed_string name, ruvia_model model_type>
+    [[nodiscard]] auto field(const model_type& model RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND;
 
-    template <typename value_or_optional_type, typename min_type, typename max_type>
-    validator& range(const value_or_optional_type& value, std::string_view field, min_type min_value, max_type max_value, std::string_view message = "is out of range") & RUVIA_LIFETIMEBOUND {
-        model_issue_sink sink(*this);
-        sink.range(value, field, min_value, max_value, message);
-        return *this;
-    }
-
-    template <typename value_or_optional_type>
-    validator& one_of(const value_or_optional_type& value, std::string_view field, std::initializer_list<std::string_view> allowed, std::string_view message = "is not allowed") & RUVIA_LIFETIMEBOUND {
-        model_issue_sink sink(*this);
-        sink.one_of(value, field, allowed, message);
-        return *this;
-    }
-
-    // Applies the same rule types as model field descriptors; each_rule issues use `field[i]` / `field.key` paths.
-    template <typename value_or_optional_type, validation_rule... rule_types>
-    validator& check(const value_or_optional_type& value, std::string_view field, rule_types... rules_value) & RUVIA_LIFETIMEBOUND {
-        model_issue_sink sink(*this);
-        sink.check(value, field, rules_value...);
-        return *this;
-    }
+    template <typename value_type>
+    [[nodiscard]] auto value(const value_type& input RUVIA_LIFETIMEBOUND, std::string_view field RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND;
 
     [[nodiscard]] bool ok() const noexcept {
-        return issues_.empty();
+        return issues_.empty() && !failed_;
     }
 
     [[nodiscard]] const issue_list_type& issues() const& noexcept RUVIA_LIFETIMEBOUND {
@@ -960,36 +489,215 @@ public:
     [[nodiscard]] issue_list_type take_issues() && noexcept;
 
 private:
-    friend class model_issue_sink;
+    friend struct detail::model_validation_access;
+    template <typename>
+    friend class detail::validation_field;
 
+    void add_at_path(const detail::model_path& path, std::string_view code, std::string_view message);
+
+    static constexpr detail::model_path root_{};
     issue_list_type issues_;
+    const detail::model_path* prefix_ = &root_;
+    bool discard_ = false;
+    bool failed_ = false;
 };
 
 namespace detail {
 
-struct model_issue_sink_access final {
-    [[nodiscard]] static ::ruvia::model_issue_sink scoped(const ::ruvia::model_issue_sink& parent, const model_path& prefix) noexcept {
-        return ::ruvia::model_issue_sink(parent.issues_, parent.valid_flag_, prefix);
+template <typename value_type>
+class validation_field final {
+    static constexpr bool text = is_rule_text<value_type>;
+    static constexpr bool sized = model_has_container_size_rule<value_type>();
+
+public:
+    validation_field(const validation_field&) = delete;
+    validation_field& operator=(const validation_field&) = delete;
+
+    validation_field& error(std::string_view code, std::string_view message) {
+        out_.add_at_path(path_, code, message);
+        return *this;
     }
+
+    validation_field& required(std::string_view message = "is required") {
+        return check(input_ != nullptr, "required", message);
+    }
+
+    validation_field& not_empty(std::string_view message = "must not be empty")
+        requires(text || sized)
+    {
+        return check(!input_ || size() != 0, "empty", message);
+    }
+
+    validation_field& min_bytes(std::size_t bound, std::string_view message = "too few bytes")
+        requires(text || is_ruvia_bytes<value_type>)
+    {
+        return check(!input_ || size() >= bound, "too_small", message);
+    }
+
+    validation_field& max_bytes(std::size_t bound, std::string_view message = "too many bytes")
+        requires(text || is_ruvia_bytes<value_type>)
+    {
+        return check(!input_ || size() <= bound, "too_big", message);
+    }
+
+    validation_field& min_chars(std::size_t bound, std::string_view message = "too few characters")
+        requires text
+    {
+        return check(!input_ || chars() >= bound, "too_small", message);
+    }
+
+    validation_field& max_chars(std::size_t bound, std::string_view message = "too many characters")
+        requires text
+    {
+        return check(!input_ || chars() <= bound, "too_big", message);
+    }
+
+    template <typename bound_type>
+        requires validation_bound<value_type, bound_type>
+    validation_field& min(const bound_type& bound, std::string_view message = "is too small") {
+        return check(!input_ || !validation_less(comparable(), bound), "too_small", message);
+    }
+
+    template <typename bound_type>
+        requires validation_bound<value_type, bound_type>
+    validation_field& max(const bound_type& bound, std::string_view message = "is too big") {
+        return check(!input_ || !validation_greater(comparable(), bound), "too_big", message);
+    }
+
+    template <typename low_type, typename high_type>
+        requires(validation_bound<value_type, low_type> && validation_bound<value_type, high_type>)
+    validation_field& between(const low_type& low, const high_type& high, std::string_view message = "is out of range") {
+        return min(low, message).max(high, message);
+    }
+
+    template <typename bound_type>
+        requires(!sized && validation_bound<value_type, bound_type>)
+    validation_field& gt(const bound_type& bound, std::string_view message = "is too small") {
+        return check(!input_ || validation_greater(*input_, bound), "too_small", message);
+    }
+
+    template <typename bound_type>
+        requires(!sized && validation_bound<value_type, bound_type>)
+    validation_field& lt(const bound_type& bound, std::string_view message = "is too big") {
+        return check(!input_ || validation_less(*input_, bound), "too_big", message);
+    }
+
+    validation_field& email(std::string_view message = "is not an email address")
+        requires text
+    {
+        return check(!input_ || is_email_like(model_text_view(*input_)), "email", message);
+    }
+
+    validation_field& uuid(std::string_view message = "is not a UUID")
+        requires text
+    {
+        return check(!input_ || ruvia::uuid::try_parse(model_text_view(*input_)).has_value(), "uuid", message);
+    }
+
+    validation_field& one_of(std::initializer_list<std::string_view> allowed, std::string_view message = "is not allowed")
+        requires text
+    {
+        return check(!input_ || std::find(allowed.begin(), allowed.end(), model_text_view(*input_)) != allowed.end(), "one_of", message);
+    }
+
+    template <fixed_string expression>
+    validation_field& pattern(std::string_view message = "does not match")
+        requires text
+    {
+        return check(!input_ || matches_pattern<expression>(model_text_view(*input_)), "pattern", message);
+    }
+
+    template <std::predicate<const value_type&> predicate_type>
+    validation_field& custom(predicate_type&& predicate, std::string_view message = "is invalid") {
+        return check(!input_ || std::invoke(predicate, *input_), "custom", message);
+    }
+
+    template <typename visitor_type>
+    validation_field& each(visitor_type&& visit)
+        requires(is_model_sequence<value_type> || is_ruvia_map<value_type>)
+    {
+        if (input_) {
+            if constexpr (is_ruvia_map<value_type>) {
+                for (const auto& entry : *input_) {
+                    visit_item(entry.value_, entry.key_.view(), visit);
+                }
+            } else {
+                std::size_t index = 0;
+                for (const auto& item : *input_) {
+                    visit_item(item, index++, visit);
+                }
+            }
+        }
+        return *this;
+    }
+
+private:
+    friend class ::ruvia::validator;
+    template <typename>
+    friend class validation_field;
+
+    template <typename segment_type>
+    validation_field(validator& out, const value_type* input, const model_path& parent, segment_type segment) noexcept :
+        out_(out),
+        input_(input),
+        path_(parent, segment) {}
+
+    template <typename item_type, typename segment_type, typename visitor_type>
+    void visit_item(const item_type& item, segment_type segment, visitor_type& visit) {
+        if constexpr (is_optional_v<item_type>) {
+            if (item) {
+                visit_item(*item, segment, visit);
+            }
+        } else {
+            validation_field<item_type> child(out_, std::addressof(item), path_, segment);
+            visit(child);
+        }
+    }
+
+    validation_field& check(bool accepted, std::string_view code, std::string_view message) {
+        return accepted ? *this : error(code, message);
+    }
+
+    [[nodiscard]] std::size_t size() const noexcept {
+        if constexpr (text) {
+            return model_text_view(*input_).size();
+        } else {
+            return model_size(*input_);
+        }
+    }
+
+    [[nodiscard]] std::size_t chars() {
+        if (characters_ == std::string_view::npos) {
+            characters_ = utf8_codepoint_count(model_text_view(*input_));
+        }
+        return characters_;
+    }
+
+    [[nodiscard]] decltype(auto) comparable() const {
+        if constexpr (sized) {
+            return size();
+        } else {
+            return *input_;
+        }
+    }
+
+    validator& out_;
+    const value_type* input_;
+    model_path path_;
+    std::size_t characters_ = std::string_view::npos;
 };
 
 }  // namespace detail
 
-}  // namespace ruvia
+template <typename value_type>
+auto validator::value(const value_type& input, std::string_view field) & {
+    if constexpr (detail::is_optional_v<value_type>) {
+        return detail::validation_field<typename value_type::value_type>(*this, input ? std::addressof(*input) : nullptr, *prefix_, field);
+    } else if constexpr (std::is_pointer_v<value_type>) {
+        return detail::validation_field<std::remove_cv_t<std::remove_pointer_t<value_type>>>(*this, input, *prefix_, field);
+    } else {
+        return detail::validation_field<value_type>(*this, std::addressof(input), *prefix_, field);
+    }
+}
 
-// Validation rule macros.
-#define RUVIA_MIN(value, message) ::ruvia::min_rule<value, ::ruvia::fixed_string{message}>
-#define RUVIA_MAX(value, message) ::ruvia::max_rule<value, ::ruvia::fixed_string{message}>
-#define RUVIA_GT(value, message) ::ruvia::gt_rule<value, ::ruvia::fixed_string{message}>
-#define RUVIA_LT(value, message) ::ruvia::lt_rule<value, ::ruvia::fixed_string{message}>
-#define RUVIA_MIN_BYTES(value, message) ::ruvia::min_bytes_rule<value, ::ruvia::fixed_string{message}>
-#define RUVIA_MAX_BYTES(value, message) ::ruvia::max_bytes_rule<value, ::ruvia::fixed_string{message}>
-#define RUVIA_MIN_CHARS(value, message) ::ruvia::min_chars_rule<value, ::ruvia::fixed_string{message}>
-#define RUVIA_MAX_CHARS(value, message) ::ruvia::max_chars_rule<value, ::ruvia::fixed_string{message}>
-#define RUVIA_NOT_EMPTY(message) ::ruvia::not_empty_rule<::ruvia::fixed_string{message}>
-#define RUVIA_UUID(message) ::ruvia::uuid_rule<::ruvia::fixed_string{message}>
-#define RUVIA_ONE_OF(message, ...) ::ruvia::one_of_rule<::ruvia::fixed_string{message} __VA_OPT__(, ) __VA_ARGS__>
-#define RUVIA_EMAIL(message) ::ruvia::email_rule<::ruvia::fixed_string{message}>
-#define RUVIA_PATTERN(pattern, message) ::ruvia::pattern_rule<pattern, ::ruvia::fixed_string{message}>
-#define RUVIA_CUSTOM(predicate, message) ::ruvia::custom_rule<predicate, ::ruvia::fixed_string{message}>
-#define RUVIA_EACH(...) ::ruvia::each_rule<__VA_ARGS__>
+}  // namespace ruvia

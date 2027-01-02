@@ -775,7 +775,7 @@ TEST(Ruvia, testing_facade_app_config_startup_failures_fallbacks_and_scope_valid
         a.on_error([brand](ruvia::context& c, ruvia::http_error_view err) -> ruvia::task<ruvia::http_response> {
             if (c.request().query("validate") == "1") {
                 ruvia::validator v;
-                v.required(std::optional<std::string>{}, "email", "email is required");
+                v.value(std::optional<std::string>{}, "email").required("email is required");
                 co_return ruvia::response::error({.status_ = ruvia::http_status::unprocessable_content, .code_ = "invalid_payload", .message_ = "bad payload", .validation_issues_ = v.issues()});
             }
             co_return ruvia::response::text(brand + ":error", {.status_ = err.status()});
