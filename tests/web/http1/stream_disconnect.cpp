@@ -83,6 +83,9 @@ void register_routes(ruvia::router& router, const std::shared_ptr<counters>& ctr
             }
             if (orig.stop_requested()) {
                 ctrs->ctx_cancelled.fetch_add(1);
+                if (mode == "writer") {
+                    throw std::system_error(std::make_error_code(std::errc::operation_canceled));
+                }
             }
         });
         routes.get("/disconnect/pipeline", [ctrs](ruvia::stream_context& c) -> ruvia::task<void> {

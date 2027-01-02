@@ -20,9 +20,7 @@
 #include "routing/route_table.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
-#include "ruvia/data_common.h"
 #include "ruvia/function_ref.h"
-#include "ruvia/http_client.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -114,15 +112,6 @@ template web_worker_submit_result web_worker_ref::deliver<web_worker_submit_resu
 namespace ruvia::detail {
 
 namespace {
-
-[[nodiscard]] bool startup_cancelled(const std::error_code& error) noexcept {
-#if defined(RUVIA_ENABLE_DATABASE) || defined(RUVIA_ENABLE_REDIS)
-    if (error == make_error_code(backend_error_code::closing)) {
-        return true;
-    }
-#endif
-    return error == std::errc::operation_canceled || error == make_error_code(http_client_errc::closing);
-}
 
 void cancel_queued_job(root_result_state<void>& completion) noexcept {
     try {
@@ -403,7 +392,7 @@ task<void> web_worker_runtime::run_worker() {
     } catch (const std::system_error& error) {
         // Closing a pending connect is expected. An independent startup
         // failure must still reach run(), even when stop won the race.
-        if (!stop_token_.stop_requested() || !startup_cancelled(error.code())) {
+        if (!stop_token_.stop_requested() || !is_worker_shutdown_error(error.code())) {
             (void)runtime_.fail(std::current_exception());
         }
     } catch (...) {

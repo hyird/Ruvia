@@ -5,6 +5,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -27,6 +28,8 @@ namespace ruvia::detail {
 
 struct http_server_options;
 class worker_retained_io_service;
+
+[[nodiscard]] bool is_worker_shutdown_error(const std::error_code& error) noexcept;
 
 [[nodiscard]] retained_io_token active_retained_io_token(asio::execution_context& context, const worker_ref& worker) noexcept;
 

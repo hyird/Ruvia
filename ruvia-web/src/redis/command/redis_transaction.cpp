@@ -17,6 +17,7 @@
 #include "ruvia/lane_lease.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/server_observation.h"
+#include "ruvia/timeout_duration.h"
 #include "ruvia/worker_timer.h"
 
 namespace ruvia::detail {
@@ -393,12 +394,12 @@ task<bool> redis_pool::execute_watched_transaction(
         }
         const auto jitter = transaction_retry_jitter(base, maximum, attempt, this);
         if (jitter > timeout_duration::duration_type::zero()) {
-            const auto remaining = operation_timeout_value.remaining();
-            if (remaining && *remaining <= jitter) {
+            const auto retry_at = deadline_after(jitter);
+            if (const auto limit = operation_timeout_value.deadline(); limit && retry_at >= *limit) {
                 throw redis_error(backend_error_code::timeout, "redis watched transaction timed out");
             }
             const linked_operation_options linked(options, io_tasks_.token());
-            const auto sleep_res = co_await sleep_for(slots_.worker(), jitter, linked.options().stop_token_);
+            const auto sleep_res = co_await sleep_until(slots_.worker(), retry_at, linked.options().stop_token_);
             if (sleep_res != sleep_status::elapsed) {
                 throw redis_error(backend_error_code::cancelled, "redis watched transaction retry cancelled");
             }

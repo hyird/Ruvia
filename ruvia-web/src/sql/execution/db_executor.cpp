@@ -1,7 +1,6 @@
 #include "ruvia/db_executor.h"
 
 #include <array>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -29,6 +28,7 @@
 #include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/server_observation.h"
+#include "ruvia/timeout_duration.h"
 #include "ruvia/worker_timer.h"
 
 namespace ruvia {
@@ -396,23 +396,17 @@ task<void> db_executor::execute_in_transaction(
     function_ref<task<void>(db_transaction&)> callback,
     db_transaction_options tx_options) {
     const auto driver = executor.query_driver();
-    std::optional<operation_deadline> overall_deadline;
-    if (executor.options_.timeout_) {
-        overall_deadline.emplace(executor.options_.timeout_->deadline_from(std::chrono::steady_clock::now()));
-    }
+    const operation_deadline overall_deadline(executor.options_.timeout_);
 
     for (std::uint32_t attempt = 0;; ++attempt) {
         if (executor.options_.stop_token_.stop_requested() || executor.request_stop_.stop_requested()) {
             throw db_error(backend_error_code::cancelled, driver, "database transaction cancelled");
         }
-        if (overall_deadline && overall_deadline->expired()) {
+        if (overall_deadline.expired()) {
             throw db_error(backend_error_code::timeout, driver, "database transaction timed out");
         }
 
-        auto options = executor.options_;
-        if (overall_deadline) {
-            options.timeout_ = overall_deadline->timeout();
-        }
+        auto options = detail::db_remaining_options(executor.options_, overall_deadline);
         std::exception_ptr failure;
         bool retryable_failure = false;
         {
@@ -462,14 +456,12 @@ task<void> db_executor::execute_in_transaction(
         }
         const auto jitter = detail::transaction_retry_jitter(tx_options.retry_base_delay_.value(), tx_options.retry_max_delay_.value(), attempt, &executor);
         if (jitter > timeout_duration::duration_type::zero()) {
-            if (overall_deadline) {
-                const auto remaining = overall_deadline->remaining();
-                if (!remaining || *remaining <= jitter) {
-                    throw db_error(backend_error_code::timeout, driver, "database transaction timed out");
-                }
+            const auto retry_at = deadline_after(jitter);
+            if (const auto limit = overall_deadline.deadline(); limit && retry_at >= *limit) {
+                throw db_error(backend_error_code::timeout, driver, "database transaction timed out");
             }
             const linked_operation_options linked(executor.options_, executor.request_stop_, shutdown);
-            const auto sleep_res = co_await sleep_for(executor.worker(), jitter, linked.options().stop_token_);
+            const auto sleep_res = co_await sleep_until(executor.worker(), retry_at, linked.options().stop_token_);
             if (sleep_res != sleep_status::elapsed) {
                 throw db_error(backend_error_code::cancelled, driver, "database transaction retry cancelled");
             }

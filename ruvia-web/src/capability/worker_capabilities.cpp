@@ -7,16 +7,20 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
+#include <asio/error.hpp>
 #include <asio/execution_context.hpp>
 
 #include "capability/worker_state.h"
 #include "context/context_services.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/context.h"
+#include "ruvia/data_common.h"
 #include "ruvia/env.h"
+#include "ruvia/http_client_types.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -26,6 +30,15 @@
 #include "server/server_options.h"
 
 namespace ruvia::detail {
+
+bool is_worker_shutdown_error(const std::error_code& error) noexcept {
+#if defined(RUVIA_ENABLE_DATABASE) || defined(RUVIA_ENABLE_REDIS)
+    if (error == make_error_code(backend_error_code::closing)) {
+        return true;
+    }
+#endif
+    return error == std::errc::operation_canceled || error == asio::error::operation_aborted || error == make_error_code(http_client_errc::closing);
+}
 
 class worker_retained_io_service final : public asio::execution_context::service {
 public:

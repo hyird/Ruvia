@@ -13,10 +13,10 @@
 
 #include <asio/error.hpp>
 
+#include "capability/worker_capabilities.h"
 #include "context/context_access.h"
 #include "context/context_services.h"
 #include "context/http_field_snapshot.h"
-#include "ruvia/http_client_types.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/lane_lease.h"
 #include "ruvia/operation_abort.h"
@@ -184,7 +184,7 @@ void apply_alternative_service(http_response& response, std::string_view value) 
 }
 
 [[nodiscard]] bool is_inbound_request_cancellation(const std::exception_ptr& exception, const context_services& services) noexcept {
-    if (exception == nullptr || (!services.connection_aborted() && !services.io().request_reset() && !services.worker_stop_token().stop_requested())) {
+    if (exception == nullptr) {
         return false;
     }
     try {
@@ -193,7 +193,14 @@ void apply_alternative_service(http_response& response, std::string_view value) 
         return false;
     } catch (const std::system_error& error) {
         const auto& code = error.code();
-        return code == std::errc::operation_canceled || code == asio::error::operation_aborted || code == make_error_code(http_client_errc::closing);
+        if (services.worker_stop_token().stop_requested()) {
+            return is_worker_shutdown_error(code);
+        }
+        // Peer EOF and a remote stream reset stop the transport token
+        // without necessarily setting the local abort/reset flags. A child
+        // dispatch's token can also be stopped independently by its caller.
+        return (code == std::errc::operation_canceled || code == asio::error::operation_aborted) &&
+            (services.connection_aborted() || services.io().request_reset() || (services.dispatch_depth() == 0 && services.io().stop_token().stop_requested()));
     } catch (...) {
         return false;
     }
