@@ -105,7 +105,7 @@ redis_encoded_script_call make_redis_encoded_script_call(std::string_view sha1, 
 
 task<redis_value> execute_redis_script(redis_pool& pool, redis_script script, redis_encoded_script_call call, request_io_metrics* io_metrics, operation_options options, retained_io_token retained_io) {
     scoped_request_io_timer timer(io_metrics, "redis");
-    const operation_deadline deadline(options.timeout_);
+    operation_deadline deadline(options.timeout_);
     {
         redis_value reply;
         co_await pool.execute_wire(borrowed_text(call.evalsha_wire_), reply, deadline, options.stop_token_, std::nullopt, retained_io);
@@ -125,7 +125,7 @@ task<redis_value> execute_redis_script(redis_pool& pool, redis_script script, re
 
 task<void> execute_redis_script_direct(redis_pool& pool, redis_script script, redis_encoded_script_call call, redis_direct_sink& sink, request_io_metrics* io_metrics, operation_options options) {
     scoped_request_io_timer timer(io_metrics, "redis");
-    const operation_deadline deadline(options.timeout_);
+    operation_deadline deadline(options.timeout_);
     // A nested NOSCRIPT is part of a script result, not a cache miss.
     // Replaying after the root token was delivered could duplicate writes.
     bool reply_started = false;

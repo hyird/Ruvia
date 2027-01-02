@@ -413,6 +413,30 @@ TEST(Ruvia, redis_connect_auth_eof_tls_deferral_and_owned_result_lifetime) {
     });
 }
 
+TEST(Ruvia, redis_script_fallback_shares_command_timeout) {
+    using namespace ruvia;
+    using namespace std::chrono_literals;
+    for (const bool direct : {false, true}) {
+        // Neither exchange alone exceeds the limit, but their sum does.
+        scripted_redis_peer peer({"-NOSCRIPT No matching script.\r\n", ":42\r\n"}, 150ms);
+        auto config = test::redis_peer_config(peer.port());
+        config.command_timeout_ = 225ms;
+        decltype(auto) io = test::new_test_io_context();
+        worker_attachment worker(io);
+        redis_client client(worker.worker(), config);
+        test::drive_backend_client(worker, client, [direct](redis_client& connected) -> task<void> {
+            const redis_script script("return 42");
+            const auto redis = connected.executor();
+            if (direct) {
+                co_await expect_redis_error(redis.eval_script<std::int64_t>(script, {}, {}), backend_error_code::timeout);
+            } else {
+                co_await expect_redis_error(redis.eval_script(script, {}, {}), backend_error_code::timeout);
+            }
+        });
+        peer.stop();
+    }
+}
+
 TEST(Ruvia, redis_command_timeout_starts_after_slot_admission_and_connect) {
     using namespace std::chrono_literals;
     delayed_connect_redis_peer peer;

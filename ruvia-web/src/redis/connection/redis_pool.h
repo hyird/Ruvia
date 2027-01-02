@@ -73,7 +73,9 @@ public:
         return slots_.worker();
     }
 
-    task<void> execute_wire(redis_request_wire wire, redis_reply_target target, const operation_deadline& deadline, stop_token stop, std::optional<timeout_duration> reply_timeout = std::nullopt, retained_io_token retained_io = {});
+    // The caller owns the logical command's deadline. Shared admission
+    // tightens it after connect so NOSCRIPT fallback uses the same budget.
+    task<void> execute_wire(redis_request_wire wire, redis_reply_target target, operation_deadline& deadline, stop_token stop, std::optional<timeout_duration> reply_timeout = std::nullopt, retained_io_token retained_io = {});
     task<void> execute_direct(redis_owned_command command, redis_direct_sink& sink, operation_options options, request_io_metrics* io_metrics);
     task<bool> execute_watched_transaction(redis_owned_command watch_command, function_ref<task<void>(redis_watch_session&)> callback, redis_watch_options watch_options, operation_options options, request_io_metrics* io_metrics);
     task<std::vector<redis_value>> execute_pipeline(redis_batch_wire commands, operation_options options, request_io_metrics* io_metrics, redis_batch_mode mode);
@@ -125,7 +127,7 @@ private:
     using admission_type = pipeline_admission<shared_member, shared_event, pipeline_depth>;
 
     struct shared_member final : admission_type::request {
-        shared_member(redis_pool& pool, redis_request_wire wire, redis_reply_target target, const operation_deadline& operation_timeout_value, stop_token stop_token_value);
+        shared_member(redis_pool& pool, redis_request_wire wire, redis_reply_target target, operation_deadline& operation_timeout_value, stop_token stop_token_value);
         ~shared_member();
 
         shared_member(const shared_member&) = delete;
@@ -137,7 +139,7 @@ private:
 
         redis_pool& pool_;
         redis_request_wire wire_;
-        operation_deadline operation_timeout_;
+        operation_deadline& operation_timeout_;
         redis_reply_target target_;
         std::size_t record_index_{0};
         shared_phase phase_{shared_phase::admitting};
@@ -158,7 +160,7 @@ private:
     };
     task<transaction_reply> execute_transaction(std::size_t slot, redis_batch_wire& commands, const operation_deadline& deadline, const stop_token& stop);
     task<void> execute_exclusive_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, std::optional<timeout_duration> reply_timeout, stop_token stop_token_value);
-    task<void> execute_shared_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, stop_token stop_token_value, retained_io_token retained_io);
+    task<void> execute_shared_wire(redis_request_wire wire, redis_reply_target target, operation_deadline& operation_timeout_value, stop_token stop_token_value, retained_io_token retained_io);
 
     void join_shared_slot(shared_member& member, std::optional<pool_lease> lease);
     void sync_shared_slot_load(std::size_t slot) noexcept;
@@ -183,7 +185,7 @@ private:
 template <typename result_type, typename source_type, typename decoder_type>
 task<result_type> redis_pool::execute_decoded(source_type source, decoder_type decoder, operation_options options, std::optional<timeout_duration> reply_timeout, request_io_metrics* io_metrics) {
     scoped_request_io_timer timer(io_metrics, "redis");
-    const operation_deadline deadline(options.timeout_);
+    operation_deadline deadline(options.timeout_);
     redis_value reply;
     co_await execute_wire(wire_for_send(source), std::ref(reply), deadline, std::move(options.stop_token_), reply_timeout);
     if constexpr (std::is_void_v<result_type>) {

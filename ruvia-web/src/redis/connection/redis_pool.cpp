@@ -77,7 +77,7 @@ struct redis_pool::shared_slot_group final {
     bool closing_{false};
 };
 
-redis_pool::shared_member::shared_member(redis_pool& pool, redis_request_wire wire, redis_reply_target target, const operation_deadline& operation_timeout_value, stop_token stop_token_value) :
+redis_pool::shared_member::shared_member(redis_pool& pool, redis_request_wire wire, redis_reply_target target, operation_deadline& operation_timeout_value, stop_token stop_token_value) :
     request(pool.admission_, std::move(stop_token_value)),
     pool_(pool),
     wire_(std::move(wire)),
@@ -622,7 +622,7 @@ task<void> redis_pool::run_shared_slot(std::size_t slot) {
     group.closing_ = false;
 }
 
-task<void> redis_pool::execute_shared_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, stop_token stop_token_value, retained_io_token retained_io) {
+task<void> redis_pool::execute_shared_wire(redis_request_wire wire, redis_reply_target target, operation_deadline& operation_timeout_value, stop_token stop_token_value, retained_io_token retained_io) {
     shared_member member(*this, std::move(wire), target, operation_timeout_value, std::move(stop_token_value));
     if (auto lease = co_await member.admit(operation_timeout_value.constrained_by(config_.acquire_timeout_), retained_io)) {
         join_shared_slot(member, std::move(lease));
@@ -646,7 +646,7 @@ task<void> redis_pool::execute_shared_wire(redis_request_wire wire, redis_reply_
 
 task<void> redis_pool::execute_direct(redis_owned_command command, redis_direct_sink& sink, operation_options options, request_io_metrics* io_metrics) {
     scoped_request_io_timer timer(io_metrics, "redis");
-    const operation_deadline deadline(options.timeout_);
+    operation_deadline deadline(options.timeout_);
     co_await execute_wire(wire_for_send(command), sink, deadline, std::move(options.stop_token_));
 }
 
@@ -658,7 +658,7 @@ task<redis_value> redis_pool::execute(std::vector<std::string> args, operation_o
     return execute_decoded<redis_value>(std::move(args), std::identity{}, std::move(options), reply_timeout, io_metrics);
 }
 
-task<void> redis_pool::execute_wire(redis_request_wire wire, redis_reply_target target, const operation_deadline& deadline, stop_token stop, std::optional<timeout_duration> reply_timeout, retained_io_token retained_io) {
+task<void> redis_pool::execute_wire(redis_request_wire wire, redis_reply_target target, operation_deadline& deadline, stop_token stop, std::optional<timeout_duration> reply_timeout, retained_io_token retained_io) {
     if (command_wire_view(wire).empty()) {
         throw std::invalid_argument("redis command must not be empty");
     }
