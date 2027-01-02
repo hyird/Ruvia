@@ -1085,6 +1085,8 @@ TEST(Ruvia, asio_endpoint_conversions_dns_primitives_and_in_memory_mtls_tcp_clie
                 tls_stream stream(co_await origin.acceptor().async_accept(asio::use_awaitable), ctx);
                 auto watched = origin.watch_scoped(stream.lowest_layer());
                 co_await stream.async_handshake(asio::ssl::stream_base::server, asio::use_awaitable);
+                co_await write_bytes(stream, "ready:");
+                origin.advance();
                 std::string received;
                 std::array<char, 64> buf{};
                 std::error_code ec;
@@ -1108,12 +1110,14 @@ TEST(Ruvia, asio_endpoint_conversions_dns_primitives_and_in_memory_mtls_tcp_clie
             EXPECT_TRUE(owner->peer_endpoint().port().value() == tls_peer.port() && owner->local_endpoint().port().value() != 0U);
             const std::array<ruvia::byte_view, 2> chunks{ruvia::as_bytes(std::string_view("hello-")), ruvia::as_bytes(std::string_view("mtls"))};
             check_client(co_await owner->write(chunks));
+            // The send half-close must leave both queued and future input intact.
+            co_await tls_peer.reach(1);
             check_client(co_await owner->finish());
             std::string reply;
             while (const auto part = unwrap_client(co_await owner->read_text())) {
                 reply.append(*part);
             }
-            EXPECT_EQ(reply, "ack:hello-mtls");
+            EXPECT_EQ(reply, "ready:ack:hello-mtls");
             auto cold_text = owner->read_text();
             co_await owner->shutdown();
             owner.reset();

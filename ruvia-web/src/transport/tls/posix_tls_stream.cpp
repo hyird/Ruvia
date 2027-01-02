@@ -1173,25 +1173,23 @@ posix_tls_step posix_tls_engine::try_shutdown_send(std::error_code& ec) noexcept
 
     ::ERR_clear_error();
     const int ret = ::SSL_shutdown(ssl_.get());
-    if (ret >= 0) {
-        if (!pending_tx_empty() && !flush_pending_tx(ec)) {
-            return ec ? posix_tls_step::failed : posix_tls_step::want_write;
+    if (ret < 0) {
+        const auto step = map_ssl_outcome(ret, ec);
+        if (step != posix_tls_step::want_read || (SSL_get_shutdown(ssl_.get()) & SSL_SENT_SHUTDOWN) == 0) {
+            if (step == posix_tls_step::failed) {
+                write_failed_ = true;
+            }
+            return step;
         }
-        shutdown_sent_ = true;
-        return posix_tls_step::completed;
-    }
-
-    const int ssl_err = ::SSL_get_error(ssl_.get(), ret);
-    if (ssl_err == SSL_ERROR_WANT_READ && (SSL_get_shutdown(ssl_.get()) & SSL_SENT_SHUTDOWN) != 0 && pending_tx_empty()) {
         ::ERR_clear_error();
-        shutdown_sent_ = true;
-        return posix_tls_step::completed;
     }
-    const auto step = map_ssl_outcome(ret, ec);
-    if (step == posix_tls_step::failed) {
-        write_failed_ = true;
+    // The BIO may still hold the alert. Resume only its flush: a second
+    // SSL_shutdown would read peer data that belongs to the receive lane.
+    shutdown_sent_ = true;
+    if (!pending_tx_empty() && !flush_pending_tx(ec)) {
+        return ec ? posix_tls_step::failed : posix_tls_step::want_write;
     }
-    return step;
+    return posix_tls_step::completed;
 }
 
 void posix_tls_engine::best_effort_shutdown_send(std::error_code& ec) noexcept {
