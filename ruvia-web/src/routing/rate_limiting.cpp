@@ -99,7 +99,8 @@ struct wide_unsigned final {
     return quotient;
 }
 
-// Configuration validation keeps every window positive.
+// A positive signed millisecond count and even two such windows fit uint64_t.
+static_assert(std::numeric_limits<std::chrono::milliseconds::rep>::digits < std::numeric_limits<std::uint64_t>::digits);
 [[nodiscard]] std::uint64_t window_length_ms(const rate_limit_rule& rule) noexcept {
     return static_cast<std::uint64_t>(ceil_milliseconds(rule.window_.value()).count());
 }
@@ -155,8 +156,7 @@ struct wide_unsigned final {
     // guarantees a nonzero fading count and a quotient below one window.
     const auto passing_remaining_ms = fading == room ? window_ms - 1 : divide_wide(wide_predecessor(multiply_wide(room, window_ms)), fading);
     const auto retry_after_ms = until_end - passing_remaining_ms;
-    // Windows are below 2^63 ms, so this sum and the retry sum above stay exact.
-    const auto reset_after_ms = current == 0 ? remaining_ms : saturating_add(remaining_ms, window_ms);
+    const auto reset_after_ms = current == 0 ? remaining_ms : remaining_ms + window_ms;
     return {.allowed_ = false, .limit_ = rule.max_requests_, .retry_after_ms_ = retry_after_ms, .reset_after_ms_ = reset_after_ms};
 }
 
@@ -166,7 +166,7 @@ struct wide_unsigned final {
     const auto limit = static_cast<std::uint64_t>(rule.max_requests_);
     const auto previous = static_cast<std::uint64_t>(slot.previous_count_);
     const auto current = static_cast<std::uint64_t>(slot.current_count_);
-    slot.stale_after_ms_ = saturating_add(window_ms, window_ms);
+    slot.stale_after_ms_ = 2 * window_ms;
     if (current >= limit) {
         return refusal(rule, previous, current, window_ms, remaining_ms);
     }
@@ -193,7 +193,7 @@ struct wide_unsigned final {
         .allowed_ = true,
         .limit_ = rule.max_requests_,
         .remaining_ = rule.max_requests_ - slot.current_count_ - spent,
-        .reset_after_ms_ = saturating_add(remaining_ms, window_ms),
+        .reset_after_ms_ = remaining_ms + window_ms,
     };
 }
 
@@ -462,7 +462,7 @@ struct sliding_window_rate_limiter::state final {
         default_rule_(rule),
         table_(capacity) {}
 
-    std::optional<rate_limit_rule> default_rule_;
+    const std::optional<rate_limit_rule> default_rule_;
     detail::rate_limit_table<detail::rate_limit_use::standalone> table_;
 };
 
@@ -525,12 +525,10 @@ keyed_sliding_window_rate_limiter::keyed_sliding_window_rate_limiter(std::size_t
 keyed_sliding_window_rate_limiter::~keyed_sliding_window_rate_limiter() = default;
 
 bool keyed_sliding_window_rate_limiter::has_default_rule() const noexcept {
-    std::lock_guard lock(mutex_);
     return limiter_.has_default_rule();
 }
 
 std::size_t keyed_sliding_window_rate_limiter::capacity() const noexcept {
-    std::lock_guard lock(mutex_);
     return limiter_.capacity();
 }
 

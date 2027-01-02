@@ -156,8 +156,8 @@ private:
 
 // Thread-safe cross-worker sliding-window rate limiter keyed on arbitrary
 // business identifiers (such as username, email, API key, or tenant ID).
-// Guards a fixed-capacity SipHash-1-3 sliding-window table with a short
-// non-blocking mutex; safe to share across all workers via shared_ptr.
+// Decisions serialize updates to the slots. The default rule and table
+// capacity are fixed at construction and can be read independently.
 class keyed_sliding_window_rate_limiter final {
 public:
     explicit keyed_sliding_window_rate_limiter(const rate_limit_config& config);
@@ -175,7 +175,7 @@ public:
     [[nodiscard]] rate_limit_decision decide(std::string_view key, const rate_limit_rule& rule, std::uintptr_t scope = 1, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
 
 private:
-    mutable std::mutex mutex_;
+    std::mutex mutex_;
     sliding_window_rate_limiter limiter_;
 };
 enum class rate_limit_scope : std::uint8_t {
