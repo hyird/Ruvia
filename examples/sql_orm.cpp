@@ -137,27 +137,34 @@ task<void> demonstrate_crud_and_computed(db_client& db, db_client& concurrent) {
         (void)co_await other.repository<line_item>().update(db_column<line_item, "id">() == 1, patch);
         const auto after = co_await repo.find_first({.where_ = db_column<line_item, "id">() == 1});
         require(before && after && before->get<"total">() == 35 && after->get<"total">() == 35, "snapshot drifted");
-        bool rejected = false;
         try {
             (void)co_await repo.update(db_column<line_item, "id">() == 1, patch);
         } catch (const db_error& err) {
-            rejected = err.code() == backend_error_code::command_failed;
+            if (err.code() != backend_error_code::command_failed || err.sqlstate() != "25006") {
+                throw;
+            }
+            co_return;
         }
-        require(rejected, "read-only tx accepted write");
+        throw std::runtime_error("read-only tx accepted write");
     }, {.isolation_ = db_transaction_isolation::repeatable_read, .access_mode_ = db_transaction_access_mode::read_only});
 
     const bool cancelled = co_await exec.in_transaction([&worker = db.worker()](db_transaction& tx) -> task<bool> {
         // Arm only after BEGIN so cancellation interrupts the statement, not pool acquisition.
         stop_source stop;
         worker_timer_registration timer;
-        const bool armed = timer.schedule(worker, std::chrono::steady_clock::now() + std::chrono::milliseconds(50), [&stop](worker_timer_status) noexcept {
-            stop.request_stop();
+        const bool armed = timer.schedule(worker, std::chrono::steady_clock::now() + std::chrono::milliseconds(50), [&stop](worker_timer_status status) noexcept {
+            if (status == worker_timer_status::expired) {
+                stop.request_stop();
+            }
         });
         require(armed, "transaction cancellation timer unavailable");
         try {
             (void)co_await tx.with_options({.timeout_ = std::chrono::seconds(5), .stop_token_ = stop.token()}).query("SELECT pg_sleep(3)");
         } catch (const db_error& err) {
-            co_return err.code() == backend_error_code::cancelled && !tx.active();
+            if (err.code() != backend_error_code::cancelled || !stop.stop_requested()) {
+                throw;
+            }
+            co_return !tx.active();
         }
         co_return false;
     });

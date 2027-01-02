@@ -143,8 +143,12 @@ private:
     task<http_response> setup(buffered_context& c) {
         auto created = co_await redis(c).command("XGROUP", "CREATE", stream_key, group_name, "0", "MKSTREAM");
         if (created.is_error()) {
-            const auto status = created.error().starts_with("BUSYGROUP") ? http_status::conflict : http_status::bad_gateway;
-            co_return response::error({.status_ = status, .message_ = created.error()});
+            const auto error = created.error();
+            const auto status = error == "BUSYGROUP" || error.starts_with("BUSYGROUP ") ? http_status::conflict : http_status::bad_gateway;
+            co_return response::error({.status_ = status, .message_ = error});
+        }
+        if (!created.is_simple_string() || created.string() != "OK") {
+            co_return response::error({.status_ = http_status::bad_gateway, .message_ = "Unexpected Redis XGROUP reply"});
         }
         co_return response::text(created.string());
     }

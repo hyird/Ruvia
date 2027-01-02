@@ -526,7 +526,9 @@ TEST(Ruvia, redis_stream_read_and_group_lifecycle_against_live_redis) {
         EXPECT_EQ((co_await redis.command("XDEL", stream, "2-0")).integer(), 1);
         const auto del_e = co_await redis.xread_group(group, consumer, after_first, no_ack);
         expect_stream_entries(del_e, stream, {"2-0"});
-        EXPECT_TRUE(del_e && del_e->front().entries().front().fields().empty());
+        if (del_e && !del_e->empty() && !del_e->front().entries().empty()) {
+            EXPECT_TRUE(del_e->front().entries().front().fields().empty());
+        }
         expect_stream_entries(co_await redis.xread_group(group, consumer, undelivered, no_ack), stream, {"3-0"});
         EXPECT_FALSE((co_await redis.xread_group(group, consumer, undelivered)).has_value());
         EXPECT_EQ((co_await redis.command("XACK", stream, group, "1-0", "2-0", "3-0", "4-0")).integer(), 2);
@@ -694,7 +696,15 @@ TEST(Ruvia, redis_transaction_nested_replies_queue_drain_and_watch_reuse_against
         EXPECT_EQ(co_await redis.del(stream), 1);
         [&] {
             ASSERT_EQ(replies.size(), 10U);
-            const auto fields = replies[1].array()[0].array()[1].array()[0].array()[1].array();
+            const auto streams = replies[1].array();
+            ASSERT_EQ(streams.size(), 1U);
+            const auto stream_reply = streams.front().array();
+            ASSERT_EQ(stream_reply.size(), 2U);
+            const auto entries = stream_reply[1].array();
+            ASSERT_EQ(entries.size(), 1U);
+            const auto entry = entries.front().array();
+            ASSERT_EQ(entry.size(), 2U);
+            const auto fields = entry[1].array();
             EXPECT_TRUE(replies[0].as<std::string_view>() == "1-0"sv && fields.size() == 4U && fields[0].as<std::string_view>() == "note\0raw"sv && fields[3].as<double>() == -1.25);
             EXPECT_TRUE(replies[2].is_null() && !replies[3].as<std::string_view>() && replies[4].array().empty() && replies[5].is_error() && replies[5].error().starts_with("WRONGTYPE ") && replies[6].as<bool>() == false && replies[7].as<bool>() == true && replies[9].as<std::int16_t>() == -2);
             EXPECT_THROW((void)replies[4].as<std::string_view>(), ruvia::conversion_error);
