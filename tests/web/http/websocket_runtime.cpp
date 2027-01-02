@@ -29,6 +29,9 @@
 
 namespace {
 
+using ruvia::http_client_test::check_client;
+using ruvia::http_client_test::unwrap_client;
+
 std::pair<asio::ip::tcp::socket, asio::ip::tcp::socket> make_socket_pair(asio::io_context& io) {
     asio::ip::tcp::acceptor acc(io, {asio::ip::address_v4::loopback(), 0});
     asio::ip::tcp::socket client(io);
@@ -56,16 +59,18 @@ TEST(Ruvia, websocket_session_runs_over_caller_owned_tcp_sockets) {
             {
                 auto unread = ws.read();
                 (void)unread;
-                const auto first = co_await ws.read();
-                EXPECT_TRUE(first && *first && (*first)->text() == "first");
-                auto msg = co_await ws.read();
-                if (!msg || !*msg) {
+                const auto first = unwrap_client(co_await ws.read());
+                if (!first) {
+                    throw std::runtime_error("first WebSocket message expected");
+                }
+                EXPECT_EQ(first->text(), "first");
+                auto msg = unwrap_client(co_await ws.read());
+                if (!msg) {
                     throw std::runtime_error("WebSocket message expected");
                 }
-                EXPECT_TRUE((co_await ws.send_borrowed(std::move(**msg))).has_value());
+                check_client(co_await ws.send_borrowed(std::move(*msg)));
             }
-            const auto eof = co_await ws.read();
-            EXPECT_TRUE(eof.has_value() && !eof->has_value());
+            EXPECT_FALSE(unwrap_client(co_await ws.read()));
             EXPECT_TRUE(ws.peer_close_code() == ruvia::websocket_close_status::normal_closure && ws.peer_close_reason() == reason);
             term = ws.termination();
         } catch (...) {
@@ -89,20 +94,22 @@ TEST(Ruvia, websocket_session_runs_over_caller_owned_tcp_sockets) {
             }();
             auto first = ws.begin_text();
             auto stale = first.write("stale");
-            EXPECT_TRUE((co_await std::move(first).finish("first")).has_value());
+            check_client(co_await std::move(first).finish("first"));
             auto whole = ws.text("other");
             auto borrowed = ws.send_borrowed(ruvia::websocket_message::borrow(ruvia::websocket_opcode::text, "borrowed"));
             auto current = ws.begin_text();
-            EXPECT_TRUE((co_await current.write("com")).has_value());
+            check_client(co_await current.write("com"));
             EXPECT_THROW((void)co_await std::move(whole), std::logic_error);
             EXPECT_THROW((void)co_await std::move(borrowed), std::logic_error);
             EXPECT_THROW((void)co_await std::move(stale), std::logic_error);
-            EXPECT_TRUE((co_await ws.ping("between")).has_value());
-            EXPECT_TRUE((co_await std::move(current).finish("posed")).has_value());
-            if (auto reply = co_await ws.read(); reply && *reply) {
-                out.emplace((*reply)->text());
+            check_client(co_await ws.ping("between"));
+            check_client(co_await std::move(current).finish("posed"));
+            auto reply = unwrap_client(co_await ws.read());
+            if (!reply) {
+                throw std::runtime_error("WebSocket reply expected");
             }
-            EXPECT_TRUE((co_await std::move(close)).has_value());
+            out.emplace(reply->text());
+            check_client(co_await std::move(close));
             term = ws.termination();
         } catch (...) {
             err = std::current_exception();
@@ -151,7 +158,7 @@ TEST(Ruvia, websocket_cancelled_final_fragment_cannot_absorb_the_next_message) {
         auto ws = session.open();
         ruvia::stop_source stop;
         auto message = ws.begin_text();
-        ruvia::http_client_test::check_client(co_await message.write("part"));
+        check_client(co_await message.write("part"));
         auto finish = std::move(message).finish("end", {.stop_token_ = stop.token()});
         stop.request_stop();
         const auto cancelled = co_await std::move(finish);
@@ -216,8 +223,7 @@ TEST(Ruvia, websocket_session_retires_unawaited_close_and_join_cold_tasks_on_tea
             await_j.emplace(sess.join());
             std::exception_ptr err;
             try {
-                const auto eof = co_await ws.read();
-                EXPECT_TRUE(eof.has_value() && !eof->has_value());
+                EXPECT_FALSE(unwrap_client(co_await ws.read()));
             } catch (...) {
                 err = std::current_exception();
             }
@@ -258,7 +264,7 @@ TEST(Ruvia, websocket_session_retires_unawaited_close_and_join_cold_tasks_on_tea
         (void)sess.open();
         std::exception_ptr err;
         try {
-            EXPECT_TRUE((co_await sess.close({.reason_ = "bye"})).has_value());
+            check_client(co_await sess.close({.reason_ = "bye"}));
         } catch (...) {
             err = std::current_exception();
         }

@@ -446,9 +446,9 @@ TEST(Ruvia, http_client_upload_abandonment_timeout_and_transport_reset_during_re
         auto response = unwrap_client(co_await exchange.response());
         (void)unwrap_client(co_await response.bytes());
         co_await origin.reach(1);
-        EXPECT_EQ(co_await client_error_code(exchange.body().write("late")), std::make_error_code(std::errc::operation_canceled));
         auto next = unwrap_client(co_await client.executor().get("/after-timeout").send());
         EXPECT_TRUE(response_text(unwrap_client(co_await next.bytes())) == "next" && client.executor().stats().failed_requests_ == 1U);
+        EXPECT_EQ(co_await client_error_code(exchange.body().write("late")), std::make_error_code(std::errc::timed_out));
     });
 
     // 3. Peer RST during unread response reports io_error to upload writer.

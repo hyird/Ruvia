@@ -189,7 +189,12 @@ namespace {
 struct upload_output_policy final {
     static void require_write(detail::http_client_response_state& state_value) {
         const auto& queue = state_value.upload()->output_;
-        if (queue.stopped_ || queue.ended_ || queue.end_requested_) {
+        if (queue.stopped_ && !queue.ended_) {
+            // A cold write or finish can start after the driver has already
+            // reported the failure that woke an earlier producer.
+            throw_stopped(state_value);
+        }
+        if (queue.ended_ || queue.end_requested_) {
             throw detail::client_failure_exception(std::make_error_code(std::errc::operation_canceled), "HTTP request upload is no longer writable");
         }
     }
