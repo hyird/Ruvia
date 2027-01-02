@@ -1143,7 +1143,7 @@ TEST(RuviaHttpPublicApi, cache_304_omitted_encoding_preserves_only_well_formed_s
 
 TEST(RuviaHttpPublicApi, cache_304_rejects_connection_specific_validation_metadata_before_refresh) {
     auto cached = make_resp({{"ETag", R"("v1")"}, {"Date", "Sun, 06 Nov 1994 08:50:37 GMT"}, {"Last-Modified", kOriginDate}, {"Content-Encoding", "gzip"}, {"Cache-Control", "max-age=30"}, {"Age", "12"}});
-    for (const auto option : {"eTaG", "LAST-modified", "date", "Content-Encoding", "bad option"}) {
+    for (const auto option : {"eTaG", "LAST-modified", "date", "Content-Encoding", "Age", "Expires", "Cache-Control", "CDN-Cache-Control", "Vary", "bad option"}) {
         const std::array update{http_header_view{"Connection", "keep-alive"}, http_header_view{"ETag", R"("v1")"}, http_header_view{"Date", "Sun, 06 Nov 1994 08:50:37 GMT"}, http_header_view{"Last-Modified", kOriginDate}, http_header_view{"Content-Encoding", "gzip"}, http_header_view{"Cache-Control", "max-age=600"}, http_header_view{"connection", option}};
         EXPECT_EQ(ruvia::match_http_cache_validators(cached, update), http_cache_validator_match::none) << option;
         EXPECT_EQ(ruvia::match_http_cache_validators(update, cached.headers()), http_cache_validator_match::none) << option;
@@ -1151,6 +1151,11 @@ TEST(RuviaHttpPublicApi, cache_304_rejects_connection_specific_validation_metada
         EXPECT_EQ(cached.header("Cache-Control"), "max-age=30");
         EXPECT_EQ(cached.header("Age"), "12");
     }
+    std::vector<http_header> stored{{"Connection", "keep-alive, VaRy"}, {"ETag", R"("v1")"}, {"Age", "12"}};
+    const std::array update{http_header_view{"ETag", R"("v1")"}, http_header_view{"Vary", "Accept-Language"}};
+    EXPECT_FALSE(ruvia::merge_http_304_response_headers(stored, update));
+    EXPECT_EQ(ruvia::find_unique_http_header(stored, "Age").value_, "12");
+    EXPECT_EQ(ruvia::find_unique_http_header(stored, "Vary").status_, ruvia::unique_lookup_status::absent);
     ASSERT_TRUE(merge_304(cached, {{"ETag", R"("v1")"}, {"X-Hop", "local"}, {"Connection", "close, X-Hop"}, {"Cache-Control", "max-age=60"}}));
     EXPECT_FALSE(cached.header("X-Hop"));
     EXPECT_EQ(cached.header("Cache-Control"), "max-age=60");

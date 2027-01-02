@@ -331,6 +331,11 @@ void root_task_completion::wait() const {
 bool root_task_completion::wait_until(std::chrono::steady_clock::time_point deadline) const {
     require_foreign_thread();
     std::unique_lock lock(mutex_);
+    // An expired deadline is a poll. A timed wait could release the lock
+    // and even overflow when converting time_point::min() to a relative wait.
+    if (complete_ || deadline <= std::chrono::steady_clock::now()) {
+        return complete_;
+    }
     return completed_.wait_until(lock, deadline, [this] {
         return complete_;
     });

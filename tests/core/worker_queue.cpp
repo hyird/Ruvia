@@ -36,6 +36,7 @@
 #include "ruvia/operation_abort.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
+#include "ruvia/task_combinators.h"
 #include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_pool.h"
 #include "ruvia/worker_ref.h"
@@ -1171,6 +1172,25 @@ TEST(Ruvia, operation_abort_guard_past_and_stopped_contracts) {
         EXPECT_EQ(calls, 0U);
     }
     EXPECT_FALSE(ruvia::worker_ref::current().valid());
+}
+
+TEST(Ruvia, when_any_reports_losing_failure_even_when_it_matches_the_winner) {
+    using namespace ruvia::test::worker_queue_tests;
+    {
+        const std::lock_guard lock(captured_failures_mutex());
+        captured_failures().clear();
+    }
+    const scoped_failure_sink guard(&record_unhandled_failure);
+    ruvia::test::run_on_io_loop([](const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        const auto fail = [](ruvia::stop_token) -> ruvia::task<void> {
+            throw std::runtime_error("independent failure");
+            co_return;
+        };
+        EXPECT_THROW((void)co_await ruvia::when_any(worker, fail, fail), std::runtime_error);
+    });
+    const std::lock_guard lock(captured_failures_mutex());
+    ASSERT_EQ(captured_failures().size(), 1U);
+    EXPECT_EQ(captured_failures().front().detail_, "independent failure");
 }
 
 TEST(Ruvia, event_loop_distinct_and_retired_failures_are_diagnosed_once) {

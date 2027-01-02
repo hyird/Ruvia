@@ -792,7 +792,7 @@ task<tl::expected<void, std::error_code>> websocket_runtime_core::close(websocke
     }
     std::optional<interrupt_reason> interrupted;
     std::optional<std::error_code> io_error;
-    bool handshake_timed_out = false;
+    bool awaiting_peer_close = false;
     {
         const write_operation_lease_type active_write(*this);
         static_cast<void>(active_write);
@@ -804,7 +804,6 @@ task<tl::expected<void, std::error_code>> websocket_runtime_core::close(websocke
                 co_await write_lane_.wait_for_idle(false, duplex_read_check{this, &throw_if_write_interrupted_thunk});
             }
             bool flush_output = false;
-            bool awaiting_peer_close = false;
             {
                 write_guard_type write_guard(*this, write_boundary::writer);
                 switch (protocol_.submit_close(code, reason)) {
@@ -855,7 +854,6 @@ task<tl::expected<void, std::error_code>> websocket_runtime_core::close(websocke
                     }
                 }
             }
-            handshake_timed_out = awaiting_peer_close && protocol_.termination() == websocket_termination::timeout;
         } catch (const std::system_error& error) {
             io_error = error.code();
         }
@@ -870,9 +868,15 @@ task<tl::expected<void, std::error_code>> websocket_runtime_core::close(websocke
     if (reader_failure_) {
         co_return tl::unexpected(reader_failure_);
     }
-    if (handshake_timed_out) {
-        // The peer never answered: an inbound connection end, not a handler fault.
-        co_return tl::unexpected(std::make_error_code(std::errc::timed_out));
+    if (awaiting_peer_close) {
+        // A read ends normally on abort or timeout, but neither completes
+        // the pending handshake. A later idempotent close has no such wait.
+        if (protocol_.termination() == websocket_termination::aborted) {
+            co_return tl::unexpected(std::make_error_code(std::errc::operation_canceled));
+        }
+        if (protocol_.termination() == websocket_termination::timeout) {
+            co_return tl::unexpected(std::make_error_code(std::errc::timed_out));
+        }
     }
     if (role_ == websocket_protocol_role::client && protocol_.termination() == websocket_termination::eof) {
         co_return tl::unexpected(make_error_code(http_client_errc::websocket_eof_before_close));

@@ -511,34 +511,25 @@ public:
             const auto field = *next_;
             ++next_;
             --fields_left_;
-            const auto name = field.name();
-            switch (name.size()) {
-                case 4:
-                    if (http_ascii_equals_ignore_case(name, "ETag")) {
-                        etag_.add_occurrence(http_trim_ows(field.value()));
-                    } else if (http_ascii_equals_ignore_case(name, "Date")) {
-                        date_.add_occurrence(field.value());
-                    }
+            switch (detail::classify_http_field_name(field.name()).response_bit_) {
+                case detail::response_header_etag:
+                    etag_.add_occurrence(http_trim_ows(field.value()));
                     break;
-                case 10:
-                    if (http_ascii_equals_ignore_case(name, "Connection")) {
-                        if (!nominated_) {
-                            nominated_.emplace();
-                        }
-                        nominated_->update(field.value());
-                    }
+                case detail::response_header_date:
+                    date_.add_occurrence(field.value());
                     break;
-                case 13:
-                    if (http_ascii_equals_ignore_case(name, "Last-Modified")) {
-                        modified_.add_occurrence(field.value());
+                case detail::response_header_connection:
+                    if (!nominated_) {
+                        nominated_.emplace();
                     }
+                    nominated_->update(field.value());
                     break;
-                case 16:
-                    if (http_ascii_equals_ignore_case(name, "Content-Encoding")) {
-                        codings_ = field.value();
-                        return true;
-                    }
+                case detail::response_header_last_modified:
+                    modified_.add_occurrence(field.value());
                     break;
+                case detail::response_header_content_encoding:
+                    codings_ = field.value();
+                    return true;
             }
         }
         return false;
@@ -558,13 +549,21 @@ public:
         return std::string_view{};
     }
 
-    // Never identify a representation using metadata declared hop-by-hop,
-    // even when the Connection line follows the validator (RFC 9110 §7.6.1).
     [[nodiscard]] bool valid_metadata() const noexcept {
         if (etag_.status_ == unique_lookup_status::repeated || modified_.status_ == unique_lookup_status::repeated || date_.status_ == unique_lookup_status::repeated) {
             return false;
         }
-        return !nominated_ || (nominated_->status() == http_connection_fields_status::valid && !nominated_->contains("ETag") && !nominated_->contains("Last-Modified") && !nominated_->contains("Date") && !nominated_->contains("Content-Encoding"));
+        if (!nominated_) {
+            return true;
+        }
+        // Dropping a nominated policy or selector can refresh the wrong
+        // variant under stale rules (RFC 9110 §7.6.1, RFC 9111 §3.2).
+        return nominated_->status() == http_connection_fields_status::valid && std::ranges::none_of(nominated_->tokens(), [](std::string_view token) {
+            constexpr auto metadata = detail::response_header_etag | detail::response_header_last_modified | detail::response_header_content_encoding |
+                detail::response_header_date | detail::response_header_age | detail::response_header_expires | detail::response_header_cache_control | detail::response_header_vary;
+            const auto& field = detail::classify_http_field_name(token);
+            return (field.response_bit_ & metadata) != 0 || field.kind_ == detail::http_field_kind::cdn_cache_control;
+        });
     }
 
     std::optional<http_connection_nominated_fields> nominated_;

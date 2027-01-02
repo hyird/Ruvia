@@ -596,6 +596,31 @@ TEST(Ruvia, websocket_client_close_handshake_and_incomplete_frame_eof) {
     }
 }
 
+TEST(Ruvia, websocket_client_abort_interrupts_pending_close_handshake) {
+    run_scripted(
+        [](scripted_origin& origin) -> asio::awaitable<void> {
+        auto socket = co_await origin.acceptor().async_accept(asio::use_awaitable);
+        auto watched = origin.watch_scoped(socket.lowest_layer());
+        const auto request = co_await read_http_head(socket);
+        co_await write_bytes(socket, make_server_handshake_response(request));
+        EXPECT_EQ((co_await read_client_frame(socket)).opcode_, 0x8);
+        origin.advance();
+        const auto error = co_await drain_until_error(socket);
+        EXPECT_TRUE(error == asio::error::eof || error == asio::error::connection_reset) << error.message();
+    },
+        [](ruvia::http_client_config&) {},
+        [](ruvia::http_client& client, scripted_origin& origin, ruvia::task_group& requests) -> ruvia::task<void> {
+        auto ws = unwrap_client(co_await client.executor().websocket("/").connect());
+        requests.spawn([](auto closing) -> ruvia::task<void> {
+            const auto result = co_await std::move(closing);
+            EXPECT_TRUE(!result && result.error() == std::errc::operation_canceled);
+        }(ws.close()));
+        co_await origin.reach(1);
+        ws.abort();
+        EXPECT_EQ(ws.termination(), ruvia::websocket_termination::aborted);
+    });
+}
+
 TEST(Ruvia, websocket_client_reads_large_frame_and_rejects_untrusted_tls_peer) {
     // 1. Frame above default message limit.
     std::string payload(ruvia::default_max_websocket_message_bytes + 1, '\0');

@@ -908,12 +908,14 @@ TEST(Ruvia, asio_task_lifecycle_abandoned_failure_async_start_and_submit) {
         auto returned = std::move(moved_full).take_rejected();
         EXPECT_THROW((void)std::move(moved_full).take_rejected(), std::logic_error);
 
-        EXPECT_FALSE(root.wait_for(ruvia::operation_timeout(std::chrono::steady_clock::time_point{})));
+        const ruvia::operation_timeout expired((std::chrono::steady_clock::time_point::min)());
+        EXPECT_FALSE(root.wait_for(expired));
         EXPECT_FALSE(root.wait_for(std::chrono::milliseconds(1)));
         EXPECT_THROW(static_cast<void>(root.wait_for(std::chrono::milliseconds(0))), std::invalid_argument);
         EXPECT_THROW(static_cast<void>(root.wait_for(std::chrono::milliseconds(-1))), std::invalid_argument);
         loops.start();
         EXPECT_TRUE(root.wait_for(std::chrono::seconds(30)));
+        EXPECT_TRUE(root.wait_for(expired));
         EXPECT_EQ(std::move(root).take_value(), 7);
         EXPECT_EQ(worker.submit(std::move(returned)).take_value().take_value(), 7);
 

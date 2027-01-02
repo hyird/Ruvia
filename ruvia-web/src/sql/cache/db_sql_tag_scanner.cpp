@@ -85,10 +85,11 @@ bool enter_cte(std::string_view& sql, std::vector<cte_binding>& names, std::size
 }
 
 [[nodiscard]] bool is_from_clause_terminator(std::string_view word) noexcept {
-    constexpr std::array<std::string_view, 16> terminators{
+    // SET ends an UPDATE target list, not a SELECT's FROM list. Both SET
+    // and LOCK are legal PostgreSQL aliases and SELECT INTO target names.
+    constexpr std::array<std::string_view, 14> terminators{
         "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET",
-        "FETCH", "FOR", "LOCK", "UNION", "INTERSECT", "EXCEPT", "SET",
-        "INTO", "RETURNING"
+        "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT", "INTO", "RETURNING"
     };
     return std::ranges::any_of(terminators, [word](std::string_view kw) {
         return sql_ascii_iequals(word, kw);

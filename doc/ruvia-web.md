@@ -1843,6 +1843,7 @@ ruvia::task<void> chat_controller::echo(ruvia::upgraded_context&, ruvia::websock
 - **客户端关闭**：WebSocket 传输层收到连接池关闭错误时保留 `http_client_errc::closing`，不将本地关闭归为对端 I/O 故障。
 - **关闭期间的传输错误**：若挂起的 `read()` 在关闭握手期间因传输错误终止会话，并发的 `close()` 返回相同的错误码。例如 HTTP/2 客户端在收到对端 Close 前遇到 `RST_STREAM(CANCEL)`，两者均返回 `std::errc::io_error`。单次读取的本地取消或超时不传给 `close()`。
 - **优雅关闭**：`close()` 只占写通道，可与挂起的 `read()` 并发——对端应答后该读取返回 `std::nullopt`（`local_close`），关闭握手超时则返回 `std::nullopt`（`timeout`）且 `close()` 返回 `tl::unexpected(std::make_error_code(std::errc::timed_out))`；无挂起读取时 `close()` 自己读到对端 Close，期间启动的 `read()` 抛 `std::logic_error`。
+- **中止握手**：在等待对端 Close 时调用 `abort()`，进行中的 `close()` 返回 `std::errc::operation_canceled`，不视为握手成功。会话终止后再次调用 `close()` 仍是幂等操作。
 - **单会话接收限额**：`max_message_bytes_` 只能收紧 `server_config::max_websocket_message_bytes_`；帧声明、分片累计与解压后增长都受限，超限发送 Close `1009`、记为 `message_too_large`。
 - **入站预算**：服务端读缓冲、分片重组与解压输出计入 `server_config::max_inbound_buffer_bytes_per_connection_` / `_per_worker_`。
 - **分片发送**：`begin_text()` / `begin_binary()` 返回 `websocket_message_writer`，适合按外部带宽预算发送大消息。`finish()` 消耗写入器；丢弃任务、取消或发送失败时中止会话，防止下一条消息被当成续帧（[RFC 6455 §5.4](https://www.rfc-editor.org/rfc/rfc6455.html#section-5.4)）。关闭握手开始或会话结束后，提交新帧返回 `std::errc::not_connected`，不计为发送成功。
@@ -3718,7 +3719,7 @@ auto page = co_await cached.repository<user>().find_and_count({.limit_ = 20});
 
 `remove`、`invalidate_tags` 返回前复制输入；空集合仍查取消和期限但不访问存储。标签忽略 ASCII 大小写、去空去重；丢弃冷任务不改缓存。
 
-- **读依赖**：回填前以 `compare_and_set` 校验全局代际和所有依赖标签。依赖包括 `FROM` / `JOIN` 读取的表（含 CTE 定义中的实际表，不含 CTE 别名）和 `db_cache_options::tags_`。
+- **读依赖**：回填前以 `compare_and_set` 校验全局代际和所有依赖标签。依赖包括 `FROM` / `JOIN` 读取的表（含 CTE 定义中的实际表，不含 CTE 别名）和 `db_cache_options::tags_`。例如 PostgreSQL 的 `FROM a AS set, b` 同时依赖 `a` 和 `b`，更新任一表都会使缓存失效。
 - **写入与失效（先释槽位再失效）**：所有自动缓存代际失效一律在**释放或关闭数据库池槽位之后**，使用 `db_cache_config::invalidation_timeout_`（默认 `5s`，不因调用方 `stop_token_` 取消而跳过）独立预算执行。单条池化写、池化 `db_pipeline::flush()` 即使因结果形状或转换错误不能交付，也会失效已提交的写入；确定未执行的语句不失效，断连等导致提交结果不明时保守失效，不替换原错误。`clear()` 和无法精确定位写表的失效都会推进全局代际。普通事务在 `commit()` 后（以及 `COMMIT` 遭遇结果未知的 I/O/超时/取消失败时）先释/关槽位再失效，纯回滚不失效；MariaDB 事务内发生隐式 DDL 提交后，即使后续失败或显式 `rollback()`，也在释放/关闭槽位后推进已隐式提交表的代际。
 - 若事务租约在 `COMMIT` 发出前已过期，尚未提交的写入不触发缓存失效；提交结果未知时仍保守失效。
 - PostgreSQL 自动提交或回滚时，命令结果须与连接返回的事务状态一致。若二者矛盾，框架报告协议错误并淘汰连接，不把未结束的事务归还池中。

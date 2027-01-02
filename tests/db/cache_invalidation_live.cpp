@@ -208,7 +208,7 @@ TEST(Ruvia, db_query_result_cache_memory_live_shared_rows_and_invalidation) {
             const auto cached = db.with_cache({});
             db_query joined;
             const auto join_sql = driver == db_driver::postgresql
-                ? R"((SELECT v FROM (SELECT 1 AS "order") AS a JOIN (SELECT 1 AS n) AS b ON a.order = b.n, records))"
+                ? R"((SELECT v FROM (SELECT 1 AS "order") AS a JOIN (SELECT 1 AS n) AS b ON a.order = b.n, (SELECT 1) AS set, records))"
                 : "(SELECT v FROM (SELECT 1 AS `order`) AS a JOIN (SELECT 1 AS n) AS b ON a.order = b.n, records)";
             joined.select(db_expr::raw_sql(join_sql).as("v"));
             expect_single_v(co_await cached.query(joined), "before");

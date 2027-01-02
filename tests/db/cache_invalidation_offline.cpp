@@ -1558,8 +1558,8 @@ TEST(Ruvia, db_query_result_cache_table_shorthand_and_table_functions_fail_close
     using namespace ruvia;
     using peer_type = test::backend_startup_peer;
 #ifdef RUVIA_ENABLE_POSTGRESQL
-    for (const auto condition : {"EXISTS (TABLE records)", "EXISTS (TABLE app.public.records)"}) {
-        // Each TABLE shorthand depends on the same table as an unqualified write.
+    for (const auto condition : {"EXISTS (TABLE records)", "EXISTS (TABLE app.public.records)", "EXISTS (SELECT 1 FROM other AS set, records)"}) {
+        // Shorthand and comma-separated sources both depend on records.
         peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {
                                                                                                    {.rows_ = {"v1"}},
                                                                                                    {.column_ = "", .command_ = "UPDATE 1"},

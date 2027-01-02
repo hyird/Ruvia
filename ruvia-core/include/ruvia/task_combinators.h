@@ -138,7 +138,7 @@ template <std::size_t index, typename variant_type, typename factory_type>
     } catch (...) {
         auto failure = std::current_exception();
         if (!winner && std::exchange(result.claimed_, true)) {
-            if (!is_cancellation_error(failure) && (!result.failure_ || !equivalent_failures(failure, result.failure_))) {
+            if (!is_cancellation_error(failure)) {
                 report_unhandled_failure("when_any cancelled child", std::move(failure));
             }
             co_return;
