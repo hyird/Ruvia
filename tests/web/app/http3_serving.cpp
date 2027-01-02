@@ -835,20 +835,26 @@ TEST(Ruvia, http3_client_udp_tunnel_shutdown_and_reused_connection_retry) {
     ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
         shared_port_reservation res(io);
         std::size_t retry_attempts = 0, reset_attempts = 0, post_attempts = 0;
-        ruvia::async_event release_handler;
+        ruvia::async_event release_handler, tunnel_cancelled;
         ruvia::stop_token upload_stop;
         ruvia::http_server server(
             loop,
             {.request_stream_ = [&](ruvia::request_stream& s) -> ruvia::task<void> {
             const auto path = s.request().path();
             if (s.tunnel_requested()) {
+                const bool cancelled_by_request = path.ends_with("/54/");
                 auto accepted = co_await s.accept_tunnel();
                 auto udp = accepted.tunnel().udp();
                 for (;;) {
                     const auto packet = co_await udp.read();
                     if (!packet) {
-                        // Client shutdown aborts all three live tunnels.
-                        EXPECT_EQ(packet.error(), std::make_error_code(std::errc::connection_aborted));
+                        if (cancelled_by_request) {
+                            EXPECT_EQ(packet.error(), std::make_error_code(std::errc::connection_reset));
+                            tunnel_cancelled.set();
+                        } else {
+                            // Client shutdown aborts all three live tunnels.
+                            EXPECT_EQ(packet.error(), std::make_error_code(std::errc::connection_aborted));
+                        }
                         co_return;
                     }
                     if (!*packet) {
@@ -934,6 +940,17 @@ TEST(Ruvia, http3_client_udp_tunnel_shutdown_and_reused_connection_retry) {
                     auto warm = unwrap_client(co_await rc.executor().get("/hello").send());
                     const auto id1 = warm.connection_info().id_;
                     EXPECT_EQ(co_await read_text(warm), "hello");
+                    ruvia::stop_source stop;
+                    auto cancelled = unwrap_client(co_await rc.executor().with_options({.stop_token_ = stop.token()}).connect_udp("/.well-known/masque/udp/echo.test/54/").open());
+                    if (!cancelled.tunnel()) {
+                        throw std::runtime_error("CONNECT-UDP rejected");
+                    }
+                    auto udp = cancelled.tunnel()->stream().udp();
+                    auto late = udp.write("after-cancel");
+                    stop.request_stop();
+                    EXPECT_EQ(co_await tunnel_cancelled.wait(worker, {.timeout_ = client_timeout}), ruvia::wait_status::value);
+                    const auto result = co_await std::move(late);
+                    EXPECT_TRUE(!result && result.error() == std::errc::operation_canceled);
                     auto upload = unwrap_client(co_await rc.executor().post("/early-response").upload());
                     auto early = unwrap_client(co_await upload.response());
                     EXPECT_EQ(co_await read_text(early), "early");

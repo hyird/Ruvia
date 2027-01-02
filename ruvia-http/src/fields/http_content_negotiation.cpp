@@ -93,13 +93,23 @@ namespace {
     return !actual.empty() && http_media_parameter_value_equals(actual, expected, true);
 }
 
-// RFC 6350 §§3.1, 10.1: a vCard charset constraint cannot override UTF-8.
-// An absent parameter is distinct from an explicitly empty quoted value.
-[[nodiscard]] bool valid_vcard_charset(std::string_view value) noexcept {
-    return value.empty() || http_media_parameter_value_equals(value, "utf-8", true);
+// HTTP and Structured Fields supply the same token or quoted spelling.
+[[nodiscard]] bool valid_registered_parameter(const http_media_type_parts& parts, std::string_view name, std::string_view value) noexcept {
+    if (!http_ascii_equals_ignore_case(parts.type_, "text")) {
+        return true;
+    }
+    if (http_ascii_equals_ignore_case(parts.subtype_, "calendar")) {
+        return valid_http_calendar_parameter(name, value);
+    }
+    if (http_ascii_equals_ignore_case(parts.subtype_, "csv") && http_ascii_equals_ignore_case(name, "header")) {
+        return valid_http_csv_header(value);
+    }
+    // RFC 6350 §§3.1, 10.1: a vCard charset cannot override UTF-8.
+    return !http_ascii_equals_ignore_case(parts.subtype_, "vcard") || !http_ascii_equals_ignore_case(name, "charset") || parameter_is(value, "utf-8");
 }
 
 enum class parameter_role : std::uint8_t { media_type,
+    checked_media_type,
     range,
     generated_range };
 
@@ -190,7 +200,7 @@ struct http_media_type_parameters final {
                 return false;
             }
             // A weight counts against the cap but never constrains the offer.
-            if (role != parameter_role::media_type && http_ascii_equals_ignore_case(name, "q")) {
+            if ((role == parameter_role::range || role == parameter_role::generated_range) && http_ascii_equals_ignore_case(name, "q")) {
                 if (quality_) {
                     return false;
                 }
@@ -229,6 +239,9 @@ struct http_media_type_parameters final {
             }
             const auto index = first_ + size_;
             if (index == max_media_parameters || parameter_value.empty()) {
+                return false;
+            }
+            if ((role == parameter_role::checked_media_type || role == parameter_role::generated_range) && !valid_registered_parameter(parts, name, parameter_value)) {
                 return false;
             }
             auto& head = heads_[bucket(name)];
@@ -1026,7 +1039,10 @@ bool valid_http_media_type(std::string_view value, http_media_type_use use, std:
     }
     http_media_type_parameters::storage_type storage;
     http_media_type_parameters parameters{&storage};
-    const auto role = accept ? parameter_role::generated_range : parameter_role::media_type;
+    if (use == http_media_type_use::syntax) {
+        return parameters.parse(suffix, parts);
+    }
+    const auto role = accept ? parameter_role::generated_range : parameter_role::checked_media_type;
     if ((accept || use == http_media_type_use::generated_accept_patch) && !suffix.empty() && http_ascii_equals_ignore_case(parts.type_, "multipart")) {
         // Advertisements constrain only the parameters they actually supply.
         multipart_requirements constraints(parts.subtype_);
@@ -1034,9 +1050,6 @@ bool valid_http_media_type(std::string_view value, http_media_type_use use, std:
     }
     if (!parameters.parse(suffix, parts, role)) {
         return false;
-    }
-    if (use == http_media_type_use::syntax) {
-        return true;
     }
     // RFC 3676 §4: DelSp is defined only for flowed plain text. Keep
     // receipt tolerant and allow advertisements to constrain DelSp alone.
@@ -1046,13 +1059,6 @@ bool valid_http_media_type(std::string_view value, http_media_type_use use, std:
             return http_ascii_equals_ignore_case(parts.subtype_, "plain") && parameter_is(parameters.value_for("format"), "flowed") &&
                 (parameter_is(delsp, "yes") || parameter_is(delsp, "no"));
         }
-    }
-    if (parts.equals("text", "csv")) {
-        const auto header = parameters.value_for("header");
-        return header.empty() || valid_http_csv_header(header);
-    }
-    if (parts.equals("text", "vcard")) {
-        return valid_vcard_charset(parameters.value_for("charset"));
     }
     if (!representation) {
         return true;
@@ -1103,10 +1109,7 @@ bool valid_generated_accept_query(std::string_view value) noexcept {
             if (multipart) {
                 return multipart->accept(key, argument);
             }
-            if (key == "charset" && range.equals("text", "vcard")) {
-                return valid_vcard_charset(argument);
-            }
-            return key != "header" || !range.equals("text", "csv") || valid_http_csv_header(argument);
+            return valid_registered_parameter(range, key, argument);
         };
         if (!parser.parameters(valid_parameter) || !parser.finish_member()) {
             return false;

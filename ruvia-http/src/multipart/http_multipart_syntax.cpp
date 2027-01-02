@@ -259,6 +259,47 @@ struct message_parameter final {
     }
 };
 
+// RFC 5545 §§3.1, 8.1: method, component and optinfo all use
+// 1*(ALPHA / DIGIT / "-") after removing the parameter's wire quoting.
+[[nodiscard]] bool valid_calendar_token(message_parameter::cursor input) noexcept {
+    auto ch = input.next();
+    do {
+        if (ch != '-' && !(ch >= '0' && ch <= '9') && !(ch >= 'A' && ch <= 'Z') && !(ch >= 'a' && ch <= 'z')) {
+            return false;
+        }
+        ch = input.next();
+    } while (ch != -1);
+    return true;
+}
+
+[[nodiscard]] bool valid_calendar_parameters(std::string_view input) noexcept {
+    message_parameter method, component, optinfo;
+    const bool valid = http_visit_mime_parameters(input, [&](const mime_parameter& parameter) noexcept {
+        const auto name = parameter.attribute_;
+        if (http_ascii_equals_ignore_case(name, "method")) {
+            return method.consume(parameter);
+        }
+        if (!repeatable_calendar_parameter(name)) {
+            return true;
+        }
+        // Each standalone occurrence is independent of continued values.
+        if (parameter.index_.empty()) {
+            const message_parameter::section section{parameter.text_.data(), parameter.text_.size(), parameter.encoded_};
+            return valid_calendar_token({std::span(&section, 1)});
+        }
+        return (http_ascii_equals_ignore_case(name, "component") ? component : optinfo).consume(parameter);
+    }, true);
+    if (!valid) {
+        return false;
+    }
+    for (const auto* field : {&method, &component, &optinfo}) {
+        if (field->seen_ != 0 && (field->has_gap() || !valid_calendar_token(field->begin_value()))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // RFC 7111 §5.1: compare the decoded value, including MIME continuations.
 [[nodiscard]] bool valid_csv_header(message_parameter::cursor input) noexcept {
     const auto matches = [input](std::string_view value) noexcept {
@@ -519,6 +560,14 @@ std::optional<external_body_requirements> http_external_body_requirements(std::s
         {std::span(&transfer, mode.empty() ? 0U : 1U)}, {std::span(&octets, size.empty() ? 0U : 1U)});
 }
 
+bool valid_http_calendar_parameter(std::string_view name, std::string_view value) noexcept {
+    if (!http_ascii_equals_ignore_case(name, "method") && !repeatable_calendar_parameter(name)) {
+        return true;
+    }
+    const auto section = http_parameter_section(value);
+    return valid_calendar_token({std::span(&section, 1)});
+}
+
 bool valid_http_csv_header(std::string_view value) noexcept {
     const auto section = http_parameter_section(value);
     return valid_csv_header({std::span(&section, 1)});
@@ -655,6 +704,9 @@ bool valid_mime_media_type(std::string_view value, const multipart_boundary& enc
         return charset.seen_ == 0 || (charset.complete() && charset.begin_value().equals_lowercase("utf-8"));
     }
     const bool calendar = text && is("calendar");
+    if (calendar && !opaque) {
+        return valid_calendar_parameters(value);
+    }
     const bool valid = http_visit_mime_parameters(value, [](const mime_parameter&) noexcept {
         return true;
     }, calendar);

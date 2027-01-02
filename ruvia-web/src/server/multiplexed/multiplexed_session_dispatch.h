@@ -170,14 +170,12 @@ public:
 
     // Multiplexed bodies must go through the protocol's DATA frames.
     task<std::size_t> write_file_some(int, std::uint64_t, std::size_t) {
-        state_.ensure_body_allowed();
+        require_body_output();
         co_return 0;
     }
 
     task<std::size_t> wait_writable() {
-        throw_if_terminated();
-        throw_if_body_failed();
-        state_.ensure_body_allowed();
+        require_body_output();
         const auto remaining = state_.remaining();
         if (remaining == 0) {
             co_return std::size_t{0};
@@ -191,6 +189,7 @@ public:
     }
 
     task<void> writev(std::span<const outbound_bytes> chunks) {
+        require_live_output();
         state_.validate_batch(chunks);
         for (const auto& chunk : chunks) {
             if (!chunk.empty()) {
@@ -208,9 +207,7 @@ public:
     }
 
     task<void> write(std::string_view chunk, const shared_bytes* shared) {
-        throw_if_terminated();
-        throw_if_body_failed();
-        state_.ensure_body_allowed();
+        require_body_output();
         if (chunk.empty() || !compression_.active()) {
             return write_encoded(chunk, shared);
         }
@@ -299,6 +296,21 @@ public:
     }
 
 private:
+    // Empty writes and buffered compression can complete without submitting
+    // DATA. They must still observe resets that arrived before admission.
+    void require_live_output() {
+        throw_if_terminated();
+        throw_if_body_failed();
+        if (io_.stream_aborted()) {
+            throw_multiplexed_reset(signal_);
+        }
+    }
+
+    void require_body_output() {
+        require_live_output();
+        state_.ensure_body_allowed();
+    }
+
     void throw_if_terminated() const {
         if (signal_.terminated()) {
             throw_multiplexed_reset(signal_);

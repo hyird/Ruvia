@@ -162,7 +162,8 @@ public:
         (void)derived().emplace_back(std::move(value));
     }
     template <typename source_type>
-        requires((is_model_output_view<element_type> && safe_model_arguments<element_type, source_type&&>) || wraps_model_move<element_type, source_type>)
+        requires((is_model_output_view<element_type> && safe_model_arguments<element_type, source_type&&>) || wraps_model_move<element_type, source_type> ||
+            checked_model_conversion<element_type, source_type> || checked_optional_conversion<element_type, source_type>)
     void push_back(source_type&& value) & {
         (void)derived().emplace_back(std::forward<source_type>(value));
     }
@@ -290,16 +291,17 @@ public:
     }
 
     template <typename source_type>
-        requires detail::wraps_model_move<t_type, source_type>
+        requires(detail::wraps_model_move<t_type, source_type> || detail::checked_model_conversion<t_type, source_type> || detail::checked_optional_conversion<t_type, source_type>)
     void resize(size_type count, source_type&& value) & {
-        // Check ownership now, but do not consume a retained element when
-        // shrinking or keeping the current size.
-        auto prepared = detail::prepare_model_element<t_type>(*this, std::move(value));
         if (count <= this->size()) {
+            if constexpr (detail::wraps_model_move<t_type, source_type>) {
+                // Check ownership without consuming an unused fill value.
+                (void)detail::prepare_model_element<t_type>(*this, std::move(value));
+            }
             items_.resize(count);
             return;
         }
-        grow_to(count, std::move(prepared));
+        grow_to(count, detail::prepare_model_element<t_type>(*this, std::forward<source_type>(value)));
     }
 
     void resize(size_type count, const t_type& value) &

@@ -981,14 +981,19 @@ TEST(Ruvia, http_client_upgrade_content_completion_and_continue_interaction) {
     (void)parse_plan(p2, "HTTP/1.1 100 Continue\r\n\r\n");
     expect_parse_err(p2.parse(sw101), http1_client_response_parse_error::invalid_protocol_switch);
 
-    for (int mode = 0; mode < 3; ++mode) {
+    auto missing_continue = https_parser(expect_up);
+    missing_continue.release_request_content();
+    ASSERT_EQ(missing_continue.complete_request_content(), http1_client_request_content_completion_status::completed);
+    expect_parse_err(missing_continue.parse(sw101), http1_client_response_parse_error::invalid_protocol_switch);
+
+    for (const bool continue_first : {false, true}) {
         auto p = https_parser(expect_up);
         p.release_request_content();
-        if (mode == 2) {
+        if (continue_first) {
             EXPECT_FALSE(parse_plan(p, "HTTP/1.1 100 Continue\r\n\r\n").request_content_signal());
         }
-        EXPECT_EQ(p.complete_request_content(), http1_client_request_content_completion_status::completed);
-        if (mode == 1) {
+        ASSERT_EQ(p.complete_request_content(), http1_client_request_content_completion_status::completed);
+        if (!continue_first) {
             EXPECT_FALSE(parse_plan(p, "HTTP/1.1 100 Continue\r\n\r\n").request_content_signal());
         }
         EXPECT_TRUE(parse_plan(p, sw101).protocol_upgrade());

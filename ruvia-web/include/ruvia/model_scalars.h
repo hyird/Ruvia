@@ -228,25 +228,6 @@ template <typename t_type>
     }
 }
 
-template <typename value_type, typename... argument_types>
-    requires safe_model_arguments<value_type, argument_types&&...>
-[[nodiscard]] value_type make_model_value(argument_types&&... arguments) {
-    if constexpr (sizeof...(argument_types) == 1 && (std::same_as<std::remove_cvref_t<argument_types>, value_type> && ...)) {
-        return clone_model_value(std::forward<argument_types>(arguments)...);
-    } else if constexpr (sizeof...(argument_types) == 0 && std::default_initializable<value_type>) {
-        return value_type();
-    } else if constexpr (sizeof...(argument_types) == 1 && std::same_as<value_type, bool> &&
-        ((std::same_as<std::remove_cvref_t<argument_types>, std::vector<bool>::reference> ||
-             std::same_as<std::remove_cvref_t<argument_types>, std::vector<bool>::const_reference>) &&
-            ...)) {
-        return (static_cast<bool>(arguments), ...);
-    } else if constexpr (sizeof...(argument_types) == 1 && is_model_scalar<value_type>) {
-        return checked_model_scalar<value_type>(std::forward<argument_types>(arguments)...);
-    } else {
-        return value_type(std::forward<argument_types>(arguments)...);
-    }
-}
-
 }  // namespace ruvia::detail
 
 namespace ruvia {
@@ -678,6 +659,59 @@ template <typename target_type, typename source_type>
     } else {
         return true;
     }
+}
+
+// Intercept conversions before a container's element parameter (including
+// optional<T>) can narrow a number or overflow a duration conversion.
+template <typename target_type, typename source_type>
+concept checked_model_conversion = !std::same_as<target_type, std::remove_cvref_t<source_type>> &&
+    ((is_model_integer<target_type> && is_model_integer<source_type>) ||
+        (is_model_floating<target_type> && std::floating_point<std::remove_cvref_t<source_type>>) ||
+        (is_chrono_timestamp<target_type> && is_chrono_timestamp<source_type> && std::convertible_to<source_type, target_type>));
+
+template <typename target_type, typename source_type>
+concept checked_optional_conversion = is_optional_v<target_type> &&
+    (checked_model_conversion<typename target_type::value_type, source_type> ||
+        (is_optional_v<source_type> && checked_model_conversion<typename target_type::value_type, typename std::remove_cvref_t<source_type>::value_type>));
+
+template <typename value_type, typename... argument_types>
+    requires safe_model_arguments<value_type, argument_types&&...>
+[[nodiscard]] value_type make_model_value(argument_types&&... arguments) {
+    if constexpr (sizeof...(argument_types) == 1 && (std::same_as<std::remove_cvref_t<argument_types>, value_type> && ...)) {
+        return clone_model_value(std::forward<argument_types>(arguments)...);
+    } else if constexpr (sizeof...(argument_types) == 0 && std::default_initializable<value_type>) {
+        return value_type();
+    } else if constexpr (sizeof...(argument_types) == 1 && std::same_as<value_type, bool> &&
+        ((std::same_as<std::remove_cvref_t<argument_types>, std::vector<bool>::reference> ||
+             std::same_as<std::remove_cvref_t<argument_types>, std::vector<bool>::const_reference>) &&
+            ...)) {
+        return (static_cast<bool>(arguments), ...);
+    } else if constexpr (sizeof...(argument_types) == 1 && is_model_scalar<value_type>) {
+        return checked_model_scalar<value_type>(std::forward<argument_types>(arguments)...);
+    } else if constexpr (sizeof...(argument_types) == 1 && is_chrono_timestamp<value_type> && (is_chrono_timestamp<argument_types> && ...)) {
+        if (!timestamp_fits<value_type>(arguments...)) {
+            throw std::out_of_range("timestamp value is out of range for target model field");
+        }
+        return value_type(arguments...);
+    } else if constexpr (sizeof...(argument_types) == 1 && (checked_optional_conversion<value_type, argument_types> && ...)) {
+        using inner_type = typename value_type::value_type;
+        if constexpr ((is_optional_v<argument_types> && ...)) {
+            if (!(arguments.has_value() && ...)) {
+                return std::nullopt;
+            }
+            return make_model_value<inner_type>(*arguments...);
+        } else {
+            return make_model_value<inner_type>(arguments...);
+        }
+    } else {
+        return value_type(std::forward<argument_types>(arguments)...);
+    }
+}
+
+template <typename value_type, typename source_type>
+    requires(is_optional_v<value_type> && checked_model_conversion<typename value_type::value_type, source_type>)
+[[nodiscard]] value_type make_model_value(std::in_place_t, source_type&& source) {
+    return make_model_value<typename value_type::value_type>(source);
 }
 
 template <typename t_type>

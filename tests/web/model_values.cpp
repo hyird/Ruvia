@@ -764,6 +764,26 @@ TEST(Ruvia, model_ownership_take_and_container_replacement_safety) {
     check_owned(ch1.get<resource_json_node>(), orig_c);
 }
 
+TEST(Ruvia, model_collection_conversions_reject_narrowing_before_mutation) {
+    ruvia::model_array<std::uint8_t> bytes;
+    bytes.push_back(255);
+    EXPECT_THROW(bytes.push_back(-1), std::out_of_range);
+    EXPECT_THROW(bytes.resize(2, 256), std::out_of_range);
+    EXPECT_EQ(ruvia::to_json(bytes), "[255]");
+
+    ruvia::model_array<std::optional<std::uint8_t>> values;
+    values.push_back(std::optional<int>{});
+    values.emplace_back(std::in_place, 7);
+    EXPECT_THROW(values.emplace_back(std::in_place, 256), std::out_of_range);
+    EXPECT_THROW(values.push_back(std::optional<int>{-1}), std::out_of_range);
+    EXPECT_THROW(values.resize(3, 256), std::out_of_range);
+    EXPECT_EQ(ruvia::to_json(values), "[null,7]");
+
+    ruvia::model_boxed_array<float> ratios;
+    EXPECT_THROW(ratios.push_back((std::numeric_limits<double>::max)()), std::out_of_range);
+    EXPECT_TRUE(ratios.empty());
+}
+
 TEST(Ruvia, model_nullable_array_resize_preserves_unused_aliased_fill) {
     ruvia::model_array<std::optional<ruvia::model_array<int>>> rows;
     rows.emplace_back().emplace().push_back(7);

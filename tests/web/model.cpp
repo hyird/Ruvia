@@ -158,6 +158,21 @@ TEST(RuviaHttpModel, boolean_array_clone_mutation_and_promoted_validation_rules)
     EXPECT_EQ(bad_flag.error().issues()[0].field(), "flags[1]");
 }
 
+TEST(RuviaHttpModel, timestamp_precision_conversion_checks_before_scaling) {
+    using namespace std::chrono;
+    timestamp_model model;
+    EXPECT_THROW((void)model.get_or<"at">(ruvia::utc_seconds::max()), std::out_of_range);
+    const auto boundary = floor<seconds>(ruvia::utc_microseconds::max());
+    model.set<"at">(boundary);
+    EXPECT_THROW(model.set<"at">(boundary + seconds{1}), std::out_of_range);
+    EXPECT_THROW(model.set<"at">(ruvia::utc_milliseconds::min()), std::out_of_range);
+    EXPECT_EQ(model.get_or<"at">(ruvia::utc_seconds::max()), time_point_cast<microseconds>(boundary));
+
+    ruvia::model_array<ruvia::utc_microseconds> items;
+    EXPECT_THROW(items.push_back(ruvia::utc_seconds::max()), std::out_of_range);
+    EXPECT_TRUE(items.empty());
+}
+
 TEST(RuviaHttpModel, rfc3339_and_civil_date_enforce_writable_year_bounds) {
     using namespace std::chrono;
     constexpr auto first = sys_days{year{0} / January / 1};

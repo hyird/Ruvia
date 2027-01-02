@@ -1678,6 +1678,8 @@ ruvia::task<void> stream_events(ruvia::stream_context& c) {
 
 #### `response_stream_writer`
 
+HTTP/2、HTTP/3 流重置后，即使写入空正文或压缩器暂未输出字节，写入也会报告流已终止。写入失败后不要继续写入或调用 `finish()`。
+
 写入器只有正文操作，不能重复提交。例如：
 
 ```cpp
@@ -2651,6 +2653,8 @@ const auto body = ruvia::to_json(response);  // {"data":["Ada","Lin"]}
 
 把已有元素移到数组末尾或 `model_map` 的新键时，容器先为新元素和索引分配空间，再移走源值。分配失败时不追加元素，原值仍可用于重试。
 
+模型容器写入数值时按目标元素类型检查范围，不先窄化再检查。`utc_seconds`、`utc_milliseconds` 提升到更高精度时也先检查目标计数范围。越界时抛 `std::out_of_range`，不会写入截断或回绕的值。
+
 <a id="api-json-codec-h"></a>
 
 ### 12.3 `json_codec.h`
@@ -3253,7 +3257,7 @@ int main() {
 #### 连接池共享自动流水线 vs 独占租约与异常淘汰
 
 - **准入顺序**：同一 Worker 的同一连接池中，共享命令和独占租约按等待顺序获得连接。归还连接时跳过已取消或已到期的请求，不必等待取消或定时回调。已有流水线腾出容量时，只接纳排在首个有效独占请求之前的共享命令。
-- **共享自动流水线**：事务外的 `db_executor::query/execute` 与 `redis_executor` 非阻塞单命令走 Worker 本地有界共享自动流水线。流水线组处于 `stalled` 时不再接纳新成员；全组成员均取消或超时则直接断连。Redis 组装写入批次时跳过已取消或已超时的命令并释放名额。已发出的命令不能撤回，后继读者按序吸收孤儿回复；交付最后一个有效回复后若只剩已取消的尾部请求，则断连而不等待这些回复。
+- **共享自动流水线**：事务外的 `db_executor::query/execute` 与 `redis_executor` 非阻塞单命令走 Worker 本地有界共享自动流水线。流水线组处于 `stalled` 时不再接纳新成员；全组成员均取消或超时则直接断连。MariaDB 发送后续命令前重检取消状态，不等 Worker 执行取消回调。Redis 组装写入批次时跳过已取消或已超时的命令并释放名额。已发出的命令不能撤回，后继读者按序吸收孤儿回复；交付最后一个有效回复后若只剩已取消的尾部请求，则断连而不等待这些回复。
 - **独占槽位与专用连接**：`in_transaction()`、`in_connection()`、`db_stream_result`、池化 `db_pipeline::flush()`、`redis_pipeline`、`redis_transaction`、`in_watched_transaction` 独占常规池槽位；Redis 阻塞命令走独立懒连接 `blocking_pool_size_per_worker_` 池（不受 `command_timeout_` 截断）；`redis_subscription` 使用池外专用连接。
 - **超时/取消/异常立即断连淘汰**：除服务端已完整排空响应、连接回到干净空闲态的应用层命令拒绝（SQL `backend_error_code::command_failed` / 调用方结果形状 `std::invalid_argument`，或 Redis 普通错误回复）外，**任何超时（含 `db_config::transaction_timeout_` 空闲超时）、取消、I/O 错误、协议错误或半途退出，均在归还池槽位前立即关闭并淘汰该物理连接**。`in_transaction()` 回调异常或未提交退出时，仅在连接干净空闲时执行 `ROLLBACK` 回收，否则直接断连淘汰；`in_connection()` 退出时始终关闭该物理连接再归还槽位。
 
@@ -4379,6 +4383,7 @@ while (auto event = co_await sub.read()) {
 - **独占连接**：每个 `redis_subscription` 拥有一条专用连接，首次在控制命令启动时打开。关闭后不重连；Redis Pub/Sub 至多一次投递，关闭期间的消息不会回放。
 - **写读分离**：订阅命令只写出；确认按线上顺序与消息交错经 `read()` 返回；同一时刻最多一个命令与一个读取在途（第二个抛 `std::logic_error`），未启动的操作可并存。
 - **先订阅后读取**：未完成任何 `subscribe` / `psubscribe` 就 `read()` 抛 `std::logic_error`。
+- **错误回复**：顶层命令错误由 `read()` 报告 `command_failed`；推送数组内的错误值不是命令回复，报告 `protocol_error` 并关闭订阅。
 - **借用边界**：事件中的频道、模式、名称与正文借用订阅句柄持有的当前回复，下一次 `read()` 开始或订阅销毁后失效；宿主停机本身不使已交付的视图失效。需长期保留时复制。
 - **空闲探活**：`redis_config::subscription_ping_interval_` 在 `read()` 等待期间计时（起点为本次 `read()` 开始，收到任何字节都重置）；一个间隔无输入且没有在途用户命令时发送 `PING`，有在途命令则以其回复作存活证明；再满一个间隔仍无输入则关闭订阅，等待中的 `read()` 抛 `redis_error(timeout)`。`PING` 回复在内部消费，从不作为事件返回；启用 ACL 时订阅用户须允许 `PING`，否则其错误回复以 `redis_error(command_failed)` 出现在 `read()`，此时应关闭探活。
 - **整次截止期**：探活与 `operation_options::timeout_` 相互独立；需要整次读取截止期时仍设置超时。

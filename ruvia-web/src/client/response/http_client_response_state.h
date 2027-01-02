@@ -447,6 +447,8 @@ private:
 class http_client_tunnel_state final {
 public:
     http_client_tunnel_state(http_client_response_state& response, http_client_tunnel_config config, bool udp);
+    static void require_write(http_client_response_state& state);
+    static bool begin_finish(http_client_response_state& state, http_client_response&);
 #ifdef RUVIA_ENABLE_HTTP3
     using http3_datagram_box = http_client_charged_box<http3_datagram_queue<http_client_in_flight_reservation>, http3_datagram_queue_deleter>;
     void bind_native_datagrams() noexcept;

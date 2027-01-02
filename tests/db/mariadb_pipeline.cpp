@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -710,8 +711,14 @@ TEST(Ruvia, db_mariadb_pipeline_abandonment_timeouts_transactions_and_security) 
     // 1. Single abandoned pipelined statement (head/follower, cancel/timeout) leaves others & connection intact.
     constexpr std::array<std::string_view, 3> sql{"SELECT v FROM a", "SELECT v FROM b", "SELECT v FROM c"};
     constexpr std::array<std::string_view, 3> vals{"a", "b", "c"};
+    enum class interruption {
+        local_stop,
+        foreign_stop,
+        timeout,
+    };
     for (const std::size_t ab_idx : {std::size_t{0}, std::size_t{1}}) {
-        for (const bool cancel : {true, false}) {
+        for (const auto cause : {interruption::local_stop, interruption::foreign_stop, interruption::timeout}) {
+            const bool cancel = cause != interruption::timeout;
             const bool unsent = cancel && ab_idx == 1;
             std::vector<reply> replies{{.rows_ = {"a"}, .deferred_ = true, .batch_ = unsent ? std::size_t{2} : std::size_t{3}}};
             if (!unsent) {
@@ -729,7 +736,16 @@ TEST(Ruvia, db_mariadb_pipeline_abandonment_timeouts_transactions_and_security) 
                 for (std::size_t i = 0; i < sql.size(); ++i) {
                     (i == ab_idx ? abandoned : others).spawn(pipeline_test::query(i == ab_idx ? ab : ex, sql[i], out[i]));
                 }
-                stop.request_stop();
+                if (cause == interruption::foreign_stop) {
+                    // The reader already queued its next turn. It must see the
+                    // foreign stop before sending a cancelled follower.
+                    std::thread sender([&stop] {
+                        stop.request_stop();
+                    });
+                    sender.join();
+                } else {
+                    stop.request_stop();
+                }
                 co_await abandoned.join();
                 peer.release_replies();
                 co_await others.join();

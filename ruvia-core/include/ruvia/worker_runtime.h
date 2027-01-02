@@ -105,6 +105,8 @@ private:
     [[nodiscard]] std::exception_ptr recorded_failure() const noexcept;
     [[nodiscard]] bool bind_group(worker_group& group) noexcept;
     void unbind_group(worker_group& group) noexcept;
+    void prepare_group_stop() noexcept;
+    void dispatch_group_stop() noexcept;
 
     std::shared_ptr<impl_type> impl_;
 };

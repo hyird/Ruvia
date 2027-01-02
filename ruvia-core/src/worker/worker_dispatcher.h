@@ -32,6 +32,10 @@
 #include "worker/worker_shutdown_registry.h"
 #include "worker/worker_timer_queue.h"
 
+namespace ruvia {
+class worker_runtime;
+}
+
 namespace ruvia::detail {
 
 class worker_loop_gate;
@@ -118,6 +122,7 @@ public:
 
 private:
     friend stop_token wait_shutdown_token(const worker_ref& worker);
+    friend class ::ruvia::worker_runtime;
     friend class ::ruvia::worker_cancellation_registration;
     friend class ::ruvia::worker_shutdown_registration;
     friend class ::ruvia::worker_timer_registration;

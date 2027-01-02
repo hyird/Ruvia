@@ -273,7 +273,7 @@ public:
     // without waiting and returns true once the reader's own statement
     // finished, after handing the role on.
     [[nodiscard]] bool read_buffered(member_type& reader);
-    // Abandons the pending followers whose deadline passed.
+    // A foreign stop may be visible before its worker callback runs.
     void expire_followers(member_type& reader, std::chrono::steady_clock::time_point now) noexcept;
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> earliest_deadline(std::size_t slot) const noexcept;
     // Fails every pending member and closes the connection.
@@ -582,7 +582,12 @@ void db_pipeline_state<io_type>::expire_followers(member_type& reader, std::chro
     auto& reading = group(reader.slot_);
     for (std::size_t offset = 0; offset < reading.pending_; ++offset) {
         auto* member = reading.record(offset).member_;
-        if (member != nullptr && member != &reader && member->event_ == db_pipeline_event::none && member->deadline_.has_value() && *member->deadline_ <= now) {
+        if (member == nullptr || member == &reader || member->event_ != db_pipeline_event::none) {
+            continue;
+        }
+        if (member->stopped()) {
+            member->cancel_active();
+        } else if (member->deadline_.has_value() && *member->deadline_ <= now) {
             abandon(*member);
             member->settle(db_pipeline_event::timed_out);
         }

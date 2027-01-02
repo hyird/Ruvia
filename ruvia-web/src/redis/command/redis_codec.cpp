@@ -949,26 +949,31 @@ std::optional<std::vector<redis_stream_read_result>> decode_redis_stream_read_re
 // and the remaining subscription count; messages carry the channel and payload,
 // with the matched pattern first for a pattern subscription.
 redis_pubsub_event decode_redis_pubsub_event(const redis_value& value) {
-    constexpr std::string_view malformed = "unexpected redis pub/sub push";
+    static constexpr std::string_view malformed = "unexpected redis pub/sub push";
     const auto items = value.is_pushed() ? value.pushed() : redis_value_array(value);
     if (items.size() < 3 || items.size() > 4) {
         throw redis_error(backend_error_code::protocol_error, malformed);
     }
-    const auto kind = redis_value_string(items[0]);
-    const auto optional_name = [&](const redis_value& item) -> std::optional<std::string_view> {
-        return item.is_null() ? std::nullopt : std::optional(redis_value_string(item));
+    // Only a top-level error can reject a command. An error nested inside
+    // a push is a malformed field, not a recoverable server rejection.
+    const auto text = [](const redis_value& item) {
+        if (!item.is_string()) {
+            throw redis_error(backend_error_code::protocol_error, malformed);
+        }
+        return item.string();
     };
+    const auto kind = text(items[0]);
     if (items.size() == 3) {
         if (kind == "message") {
-            return redis_types_access::pubsub_message(redis_value_string(items[1]), std::nullopt, redis_value_string(items[2]));
+            return redis_types_access::pubsub_message(text(items[1]), std::nullopt, text(items[2]));
         }
         const bool pattern = kind == "psubscribe" || kind == "punsubscribe";
         const bool subscribed = kind == "subscribe" || kind == "psubscribe";
-        if (!subscribed && kind != "unsubscribe" && kind != "punsubscribe") {
+        if ((!subscribed && kind != "unsubscribe" && kind != "punsubscribe") || !items[2].is_integer()) {
             throw redis_error(backend_error_code::protocol_error, malformed);
         }
-        const auto name = optional_name(items[1]);
-        const auto count = redis_value_integer(items[2]);
+        const auto name = items[1].is_null() ? std::nullopt : std::optional(text(items[1]));
+        const auto count = items[2].integer();
         if (count < 0 || (subscribed && (!name || count == 0))) {
             throw redis_error(backend_error_code::protocol_error, malformed);
         }
@@ -978,7 +983,7 @@ redis_pubsub_event decode_redis_pubsub_event(const redis_value& value) {
     if (kind != "pmessage") {
         throw redis_error(backend_error_code::protocol_error, malformed);
     }
-    return redis_types_access::pubsub_message(redis_value_string(items[2]), redis_value_string(items[1]), redis_value_string(items[3]));
+    return redis_types_access::pubsub_message(text(items[2]), text(items[1]), text(items[3]));
 }
 
 // RESP2 answers PING on a subscribed connection with the push-shaped

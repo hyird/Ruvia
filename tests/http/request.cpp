@@ -1390,6 +1390,20 @@ TEST(Ruvia, http_field_name_list_and_content_type_syntax) {
     EXPECT_FALSE(is_valid_http_content_type_field_value("text/calendar;method=REQUEST;Method=REPLY") || is_valid_http_content_type_field_value("text/plain;component=VEVENT;Component=VTODO"));
 }
 
+TEST(Ruvia, calendar_parameters_validate_each_decoded_identifier) {
+    for (const auto type : {R"(Text/Calendar;METHOD="RE\QUEST";component=X-2;component="VTODO";optinfo=busy-1)", "text/calendar;note=\"a b\"", "application/example;method=a_b"}) {
+        EXPECT_TRUE(is_valid_http_content_type_field_value(type)) << type;
+    }
+    for (const auto type : {"text/calendar;method=R_EPLY", R"(text/calendar;component="")", R"(text/calendar;optinfo="a b")", "text/calendar;component=VTODO;component=V.EVENT"}) {
+        EXPECT_FALSE(is_valid_http_content_type_field_value(type)) << type;
+        EXPECT_FALSE(is_valid_http_request_application_field("Accept", type)) << type;
+        EXPECT_FALSE(is_valid_http_response_field("Accept-Patch", type)) << type;
+    }
+    EXPECT_TRUE(is_valid_http_response_field("Accept-Query", R"(text/calendar;method=REQUEST;component="X-2")"));
+    EXPECT_FALSE(is_valid_http_response_field("Accept-Query", R"(text/calendar;method="R EPLY")"));
+    EXPECT_FALSE(is_valid_http_response_field("Accept-Query", "text/calendar;optinfo=a/b"));
+}
+
 TEST(Ruvia, generated_text_delsp_requires_flowed_plain_text) {
     for (const auto type : {"text/plain;delsp=yes", "text/plain;format=fixed;delsp=no", "text/plain;format=flowed;delsp=maybe", "text/csv;format=flowed;DelSp=yes"}) {
         EXPECT_FALSE(is_valid_http_request_application_field("Content-Type", type)) << type;

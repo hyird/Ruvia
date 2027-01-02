@@ -1301,8 +1301,9 @@ TEST(RuviaDeathTest, worker_runtime_pool_and_group_reject_reentrant_join_without
             }
             bool notified = false;
             const auto observer = ruvia::make_worker_wait_state<callback_stop_observer>(first.worker(), [&group, &second, &notified, ready] {
-                EXPECT_FALSE(ready ? group.serve() : group.start());
                 EXPECT_FALSE(second.worker().accepting());
+                EXPECT_FALSE(second.wait_until_serving());
+                EXPECT_FALSE(ready ? group.serve() : group.start());
                 notified = true;
             });
             group.request_stop();
@@ -1531,11 +1532,19 @@ TEST(RuviaDeathTest, worker_group_stops_many_members_on_a_bounded_stack) {
     const auto verify = [] {
         std::vector<std::unique_ptr<ruvia::worker_runtime>> members;
         ruvia::worker_group group;
+        std::vector<std::shared_ptr<callback_stop_observer>> observers;
+        std::size_t notifications = 0;
         for (int i = 0; i != 512; ++i) {
             members.push_back(std::make_unique<ruvia::worker_runtime>(ruvia::worker_runtime_options{.queue_capacity_ = 2}));
             group.add(*members.back());
+            observers.push_back(ruvia::make_worker_wait_state<callback_stop_observer>(members.back()->worker(), [&group, &members, &notifications] {
+                ++notifications;
+                EXPECT_FALSE(members.back()->worker().accepting());
+                group.request_stop();
+            }));
         }
         request_stop_on_bounded_stack(group);
+        EXPECT_EQ(notifications, members.size());
         for (const auto& m : members) {
             EXPECT_FALSE(m->worker().accepting());
         }

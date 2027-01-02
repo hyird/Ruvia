@@ -1970,7 +1970,7 @@ HTTP/1 请求和响应头解析器按顺序合并同名 `Transfer-Encoding` 字�
 
 #### 7.4.3 `class multipart_parser` 与一次性解析
 
-分段的 `Content-Type: text/calendar` 可重复指定 `component` 和 `optinfo` 参数（RFC 5545 §8.1）。这不允许重复整个 `Content-Type` 字段。
+分段的 `Content-Type: text/calendar` 可重复指定 `component` 和 `optinfo` 参数，但不能重复整个 `Content-Type` 字段。`method`、`component`、`optinfo` 在 MIME 续段重组和解码后逐项校验，值必须非空且仅含 ASCII 字母、数字或 `-`（[RFC 5545 §8.1](https://www.rfc-editor.org/rfc/rfc5545.html#section-8.1)）。
 
 | 成员 | 语义 |
 | --- | --- |
@@ -3085,6 +3085,7 @@ Fail-Closed 默认语义：
 
 - `http_media_type_only(value)`：返回第一个 `;` 之前、去除 OWS 的媒体类型部分（不做小写化）。视图借用输入；参数为 `borrowed_text`，因此拥有型字符串临时量无法传入。
 - `is_valid_http_content_type_field_value(value)`：校验单个 `Content-Type` 值（RFC 9110 §8.3）：`type/subtype` 均为 token（不允许通配）；允许空分号参数槽；非空参数必须是 `name=value`，`=` 两侧无空白，值为 token 或 quoted-string，最多 64 个。参数名不得重复，`text/calendar` 的 `component` 和 `optinfo` 除外（RFC 5545 §8.1）。
+- `text/calendar` 的 `method`、`component`、`optinfo` 去除引号并解析转义后，必须是非空的 ASCII 字母、数字或 `-` 序列。同样适用于本地生成的 `Accept`、`Accept-Patch` 和 `Accept-Query` 中明确指定的 `text/calendar`，不限制其他类型的同名参数。
 - 本地生成 `text/*` 的 `Content-Type` 时，仅 `text/plain; format=flowed` 可以带 `DelSp`，值为 `Yes` 或 `No`，忽略 ASCII 大小写（[RFC 3676 §4](https://www.rfc-editor.org/rfc/rfc3676.html#section-4)）。这条发送限制也适用于字节范围分段，不用于接收、原样转发或 `Accept` 中的独立参数约束。
 - `text/markdown` 没有默认字符集。生成 `Content-Type` 或解析 multipart 分段时须提供非空 `charset`，例如 `text/markdown; charset=utf-8`。`Accept` 和 `Accept-Patch` 可省略它；协商时 `variant` 忽略 ASCII 大小写（[RFC 7763 §2](https://www.rfc-editor.org/rfc/rfc7763.html#section-2)）。
 - `text/csv` 的 `header` 可省略。生成 `Content-Type`、`Accept`、`Accept-Patch`、`Accept-Query` 或解析 multipart 分段时，若提供该参数，解码后的值只能是 `present` 或 `absent`（[RFC 7111 §5.1](https://www.rfc-editor.org/rfc/rfc7111.html#section-5.1)）。
@@ -3918,7 +3919,7 @@ writer.commit_finish();
 | 成员 | 说明 |
 |---|---|
 | 构造函数 | 接管交换状态；初始请求内容阶段为完成、待发或等待 `100`。 |
-| `release_request_content()` | 报告驱动在未收到 `100` 时释放了 Expect 门控（例如有限等待超时）。它不表示请求内容完成；仍须发完请求内容并调用 `complete_request_content()`，才可接受 `101`。终止的交换不受影响；始终遵循计划的请求内容信号。 |
+| `release_request_content()` | 报告驱动在未收到 `100` 时释放了 Expect 门控（例如有限等待超时）。它只允许发送内容，不代表收到 `100`，也不表示内容已完成。发完后仍须调用 `complete_request_content()`。终止的交换不受影响。 |
 | `complete_request_content()` | 在响应头仍待解析时报告请求内容已完成；返回值见 10.7.1。 |
 | `parse(buffer) &` | 仅限左值解析器调用（右值重载 `= delete`）。`need_input` 之后，向同一逻辑前缀追加数据再调用；解析出一个响应头之后，删除 `consumed_bytes()`，仅在 `state()` 仍为 `active` 时提供下一响应头。分配失败直接传出，不完成也不使交换失败；回收资源后以同一响应前缀重试。终态下调用抛 `std::logic_error`；完整响应头到达但输入不是先前前缀的延伸时也抛 `std::logic_error`。 |
 | `state()` | `active`：仍在等待响应头；`finished`：已解析要求关闭的临时响应、最终响应、隧道或升级响应头；`failed`：响应头被拒绝。 |
@@ -3937,6 +3938,7 @@ writer.commit_finish();
 - `Connection`：除成功的 CONNECT 响应不得要求关闭外，接收方只拒绝畸形列表；它不把发送方“不得提名端到端字段”的义务误作接收方拒绝规则（RFC 9110 §7.6.1）。
 - `1xx`（`101` 除外）：通常继续等待最终响应，即使请求自身带 `Connection: close`。收到不含 `keep-alive` 选项的 HTTP/1.0 临时响应后，仍处理本次交换，但最终响应不能恢复连接复用（RFC 9112 §9.3）。临时响应明确带有 `Connection: close` 或发生上述 HTTP/1.0 分帧故障时，仍交付临时响应，但须在该头结束处关闭连接，不能把后续字节当作最终响应（RFC 9112 §§6.1、9.6）。
 - `101`：仅当响应为 HTTP/1.1、请求提供了 `Upgrade` 协议、请求内容已完成（`complete_request_content()` 或本来无内容）、交换未要求关闭、响应 `Connection` 列出 `upgrade` 且不含 `close`、响应 `Upgrade` 至少一个协议且全部为请求所提供时接受，结果为 `protocol_upgrade()`；否则报告 `invalid_protocol_switch`。
+- 请求同时带 `Upgrade` 和 `Expect: 100-continue` 时，客户端还要求在 `101` 前实际收到 `100`。等待超时后发完内容不能替代 `100`，其他临时响应也不能替代它（[RFC 9110 §7.8](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.8)）。
 - `101` 选择 `connect-udp` 或 `connect-ip` 时，必须只有一行 `Upgrade` 且只选择这一个协议，并满足 Capsule Protocol 的字段限制；选中同一列表中的其他协议则按该协议处理。专用 `connect-udp` 请求只接受 `connect-udp`。普通临时响应不结束协商；这两种 MASQUE 升级请求收到非 `101` 最终响应时保留普通分帧，读完后必须关闭连接（RFC 9298 §3.3、RFC 9484 §4.3、RFC 9297 §3.2）。
 - 自定义协议升级在请求或 `101` 中声明使用 Capsule 时，客户端检查请求与响应的字段限制，响应首次声明也不例外。重复、非布尔或 `?0` 的指示按未声明处理；非 `101` 拒绝响应仍按普通 HTTP 消息分帧（RFC 9297 §§3.2、3.4）。
 - 最终响应的复用：请求方法为 CONNECT（被拒绝的 CONNECT 保留普通响应分帧但总是在该响应后关闭，RFC 9931 §8，绝不回池）、交换的关闭策略为 `close_after_response`、临时响应已排除复用、或最终响应在 Expect 仍门控内容时到达（服务器可能仍在读取已承诺分帧的内容，RFC 9110 §10.1.1），一律关闭。否则：响应 `Connection: close` 或 HTTP/1.0 带 `Transfer-Encoding` 时关闭；HTTP/1.1 或带 `keep-alive` 时复用；其余关闭。

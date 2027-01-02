@@ -856,10 +856,7 @@ template <typename target_field_type, typename input_type>
     } else if constexpr (is_model_scalar<target_field_type>) {
         return checked_model_scalar<target_field_type>(value);
     } else if constexpr (is_chrono_timestamp<target_field_type> && is_chrono_timestamp<source_type>) {
-        if (!timestamp_fits<target_field_type>(value)) {
-            throw std::out_of_range("timestamp value is out of range for target model field");
-        }
-        return target_field_type(value);
+        return make_model_value<target_field_type>(value);
     } else {
         return clone_model_value(std::forward<input_type>(value));
     }

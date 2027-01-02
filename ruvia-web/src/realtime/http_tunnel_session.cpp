@@ -495,7 +495,7 @@ task<tl::expected<bool, std::error_code>> http_tunnel_session_core::write_datagr
                 bytes_sent_ += bytes.size();
             }
             co_return sent;
-        } catch (...) {
+        } catch (const inbound_transport_error&) {
             interrupt.throw_if_interrupted();
             throw;
         }

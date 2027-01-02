@@ -521,7 +521,9 @@ namespace ruvia::detail {
 namespace {
 
 [[nodiscard]] bool request_allows_protocol_switch(const http1_client_exchange_state& exchange_state, const http1_client_parsed_response_head& response, http1_client_request_content_phase request_content_phase) noexcept {
-    const bool request_content_allows_switch = request_content_phase == http1_client_request_content_phase::content_complete || request_content_phase == http1_client_request_content_phase::content_complete_awaiting_continue || request_content_phase == http1_client_request_content_phase::continue_received_content_complete;
+    // RFC 9110 §7.8: releasing the Expect gate permits sending content,
+    // but does not replace the server's required 100 before a 101.
+    const bool request_content_allows_switch = request_content_phase == http1_client_request_content_phase::content_complete || request_content_phase == http1_client_request_content_phase::continue_received_content_complete;
     if (http1_client_exchange_state_access::close_policy(exchange_state) == http1_close_policy::close_after_response || !request_content_allows_switch) {
         return false;
     }

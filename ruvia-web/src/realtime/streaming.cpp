@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <new>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -178,6 +179,9 @@ auto detail::response_stream_channel::run_interrupted_write_lane(operation_optio
             interrupt.throw_if_interrupted();
             co_return result;
         }
+    } catch (const std::bad_alloc&) {
+        // A concurrent reset cannot turn allocation failure into a peer error.
+        throw;
     } catch (...) {
         interrupt.throw_if_interrupted();
         throw;

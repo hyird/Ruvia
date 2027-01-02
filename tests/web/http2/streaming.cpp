@@ -38,7 +38,7 @@ using ruvia::test::append_frame;
 using ruvia::test::read_frame;
 
 struct stream_obs final {
-    std::atomic<bool> sleep_failed_{}, sleep_elapsed_{};
+    std::atomic<bool> sleep_failed_{}, sleep_elapsed_{}, reset_write_failed_{};
     std::atomic<bool> sse_cancelled_{}, sse_failed_{}, sse_finished_{};
     std::atomic<bool> head_rejected_{}, head_done_{};
     std::atomic<int> late_upload_result_{};
@@ -139,6 +139,18 @@ public:
             co_return;
         }
         co_await w->write("first\n");
+        if (c.request().query("batch").has_value()) {
+            auto batch = w->writev({});
+            if (co_await ruvia::sleep_for(c.worker(), 30s, c.stop_token()) == ruvia::sleep_status::cancelled) {
+                try {
+                    co_await std::move(batch);
+                } catch (const std::system_error& error) {
+                    obs.reset_write_failed_ = error.code() == std::errc::connection_reset;
+                    throw;
+                }
+            }
+            co_return;
+        }
         try {
             obs.sleep_elapsed_ = co_await w->sleep(30s) == ruvia::sleep_status::elapsed;
         } catch (const std::system_error&) {
@@ -314,6 +326,18 @@ TEST(Ruvia, http2_stream_disconnect_reset_and_sibling_preservation) {
         EXPECT_TRUE(obs_ptr->sleep_failed_ && !obs_ptr->sleep_elapsed_);
     }
 
+    {
+        obs_ptr->reset_write_failed_ = false;
+        auto client = connect_and_send(io, server.endpoint(), request_wire("GET", "/http2-sleeping-stream?batch=1"));
+        EXPECT_EQ(read_first_data(client), "first\n");
+        std::string rst;
+        append_frame(rst, ruvia::http2_frame_type::rst_stream, 0, 1, std::string_view("\0\0\0\x08", 4));
+        asio::write(client, asio::buffer(rst));
+        wait_until([] {
+            return obs_ptr->reset_write_failed_.load();
+        });
+        EXPECT_TRUE(obs_ptr->reset_write_failed_);
+    }
     obs_ptr->sse_cancelled_ = obs_ptr->sse_failed_ = obs_ptr->sse_finished_ = false;
     ruvia::test::hpack_decoder dec;
     auto client = connect_and_send(io, server.endpoint(), request_wire("GET", "/http2-quiet-sse"));

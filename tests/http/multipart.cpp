@@ -363,7 +363,9 @@ TEST(Ruvia, multipart_calendar_allows_repeated_components_and_optional_informati
     };
     constexpr std::string_view type = R"(Text/Calendar; component=VEVENT; Component="VTODO"; optinfo=accepted; OPTINFO=declined)";
     expect_both_parsers(wire(type), options, std::array{expected_part{"file", "data", std::nullopt, type}});
-    for (const auto invalid : {"text/calendar; method=REQUEST; Method=REPLY", "text/plain; component=VEVENT; Component=VTODO"}) {
+    constexpr std::string_view split = "text/calendar; method*1=LY; method*0*=utf-8''RE%50; component=VEVENT; component*0=VT; component*1=ODO";
+    expect_both_parsers(wire(split), options, std::array{expected_part{"file", "data", std::nullopt, split}});
+    for (const auto invalid : {"text/calendar; method=REQUEST; Method=REPLY", "text/plain; component=VEVENT; Component=VTODO", "text/calendar; component=VEVENT; component=V.TODO", "text/calendar; method*1=REPLY", "text/calendar; optinfo*0=ok; optinfo*1*=%20bad", R"(text/calendar; component="")"}) {
         expect_both_fail(wire(invalid), options, http_status::bad_request, {}, "multipart_invalid_part_headers", true);
     }
 }

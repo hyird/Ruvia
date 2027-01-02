@@ -273,27 +273,23 @@ void worker_group::member_stopping() noexcept {
 }
 
 void worker_group::request_stop() noexcept {
-    bool dispatch = false;
     {
         const std::lock_guard lock(impl_->mutex_);
-        if (impl_->stopping_ && !impl_->stop_dispatching_) {
+        if (impl_->stopping_) {
             return;
         }
-        if (!impl_->stopping_) {
-            impl_->stopping_ = true;
-            impl_->stop_dispatching_ = true;
-            dispatch = true;
+        impl_->stopping_ = true;
+        impl_->stop_dispatching_ = true;
+        // Abort all phase waits and close every gate before entering any
+        // observer. A repeat caller can then return without recursively
+        // dispatching the next member or waiting for a callback to finish.
+        for (auto* member : impl_->members_) {
+            member->prepare_group_stop();
         }
     }
-    // Publish group stop before notifying members, which can reenter it.
-    // Every caller closes admission on all members; repeats are nonwaiting
-    // even while the winning dispatch is notifying an earlier member.
     const detail::join_dependency notification(*impl_);
     for (auto* member : impl_->members_) {
-        member->request_stop();
-    }
-    if (!dispatch) {
-        return;
+        member->dispatch_group_stop();
     }
     const std::lock_guard lock(impl_->mutex_);
     impl_->stop_dispatching_ = false;

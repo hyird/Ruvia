@@ -928,17 +928,18 @@ task<tl::expected<std::optional<http_tunnel_input>, std::error_code>> http_clien
 
 task<tl::expected<bool, std::error_code>> http_client_pool::send_http3_datagram(http_client_response pin, std::string_view payload, operation_options operation) {
     auto& state = *pin.state_;
-    auto* const tunnel = state.tunnel();
-    if (tunnel == nullptr || !tunnel->accepted_ || state.pool_ == nullptr || state.flags_.pool_closed_ || state.flags_.abandoned_ || tunnel->output_.stopped_ || tunnel->output_.ended_ || tunnel->output_.end_requested_) {
-        co_return tl::unexpected(make_error_code(http_client_errc::closing));
-    }
-    auto* const connection_value = state.bound_stream<http3_client_stream>() ? state.pool_->find_http3_connection(state) : nullptr;
-    if (connection_value == nullptr) {
+    auto* const tunnel = state.accepted_tunnel();
+    if (tunnel == nullptr) {
         co_return tl::unexpected(make_error_code(http_client_errc::closing));
     }
     auto lane = acquire_lane(tunnel->output_.operation_active_, "HTTP/3 tunnel output is already active");
     try {
         const http_client_operation_interruption interruption(state, http_client_operation_lane::output, operation);
+        http_client_tunnel_state::require_write(state);
+        auto* const connection_value = state.pool_ && state.bound_stream<http3_client_stream>() ? state.pool_->find_http3_connection(state) : nullptr;
+        if (connection_value == nullptr) {
+            co_return tl::unexpected(make_error_code(http_client_errc::closing));
+        }
         try {
             const bool sent = co_await connection_value->send_datagram(state, std::as_bytes(std::span(payload.data(), payload.size())));
             state.throw_if_output_interrupted();
@@ -946,7 +947,7 @@ task<tl::expected<bool, std::error_code>> http_client_pool::send_http3_datagram(
                 tunnel->bytes_sent_ += payload.size();
             }
             co_return sent;
-        } catch (...) {
+        } catch (const client_failure_exception&) {
             state.throw_if_output_interrupted();
             throw;
         }

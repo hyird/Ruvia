@@ -93,12 +93,13 @@ public:
         std::exception_ptr async_failure_;
     };
 
-    // Optional membership in one worker_group plus in-flight notification count.
-    // Guarded by `mutex_`.
+    // Membership and in-flight notification count are guarded by `mutex_`.
     struct group_binding final {
         worker_group* group_{nullptr};
         worker_runtime* member_{nullptr};
         std::size_t active_notifications_{0};
+        // Only the group's winning stop caller writes and consumes this claim.
+        bool shutdown_claimed_{false};
     };
 
     impl_type(detail::worker_queue_capacity capacity, worker_io_policy policy, blocking_pool* pool) :
@@ -280,29 +281,31 @@ public:
         publish_phase(phase_type::serving);
     }
 
+    [[nodiscard]] bool begin_stop(std::thread::id dispatch_thread) noexcept {
+        {
+            const std::lock_guard lock(mutex_);
+            const auto current = state_locked();
+            if (current != worker_runtime_state::ready && current != worker_runtime_state::running) {
+                return false;
+            }
+            // Stop observers can synchronously query the phase barriers.
+            state_.store(worker_runtime_state::stopping, std::memory_order_release);
+            stop_dispatch_thread_ = dispatch_thread;
+        }
+        startup_.phase_changed_.notify_all();
+        return true;
+    }
+
     void request_stop() noexcept {
         if (const auto current = state();
             (current == worker_runtime_state::stopping || current == worker_runtime_state::stopped) && !dispatcher_->accepting()) {
             return;
         }
         const auto self = shared_from_this();
-        bool dispatch = false;
-        {
-            const std::lock_guard lock(mutex_);
-            const auto current = state_locked();
-            dispatch = current == worker_runtime_state::ready || current == worker_runtime_state::running;
-            if (dispatch) {
-                // Stop notifications can query the barriers synchronously,
-                // even when another caller closes the dispatcher first.
-                state_.store(worker_runtime_state::stopping, std::memory_order_release);
-                stop_dispatch_thread_ = std::this_thread::get_id();
-            }
-        }
+        const bool dispatch = begin_stop(std::this_thread::get_id());
         if (dispatch) {
-            startup_.phase_changed_.notify_all();
             // Publish independent stop before shutdown listeners can reenter
-            // group stop. Its self-stop recursion closes admission through the
-            // same nonwaiting path as every other repeat caller.
+            // group stop. The group may claim this dispatcher's notification.
             notify_group();
         }
         // Losing the lifecycle transition does not imply its winner has
@@ -737,6 +740,22 @@ void worker_runtime::request_serve() {
 bool worker_runtime::wait_until_serving() {
     const auto impl = impl_;
     return impl->wait_for(impl_type::phase_type::serving);
+}
+
+void worker_runtime::prepare_group_stop() noexcept {
+    // Group dispatch has its own join barrier. Never replace the thread of
+    // an independent stop already notifying the group.
+    (void)impl_->begin_stop({});
+    impl_->group_.shutdown_claimed_ = impl_->dispatcher_->begin_stopping(false);
+}
+
+void worker_runtime::dispatch_group_stop() noexcept {
+    if (std::exchange(impl_->group_.shutdown_claimed_, false)) {
+        // Retirement publication can itself reenter join after the observer
+        // passes have finished but before the loop has a retirement wakeup.
+        const detail::join_dependency notification(*impl_->dispatcher_);
+        impl_->dispatcher_->notify_stopping(true);
+    }
 }
 
 void worker_runtime::request_stop() noexcept {

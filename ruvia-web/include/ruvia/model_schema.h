@@ -672,7 +672,7 @@ void store_field_value(value_type&& value, store_type&& store) {
     using raw_input_type = std::remove_cvref_t<value_type>;
     if constexpr (is_model_scalar<field_type>) {
         store(checked_model_scalar<field_type>(value));
-    } else if constexpr (is_model_output_only<field_type> && !std::same_as<raw_input_type, field_type>) {
+    } else if constexpr ((is_model_output_only<field_type> && !std::same_as<raw_input_type, field_type>) || (is_chrono_timestamp<field_type> && is_chrono_timestamp<raw_input_type>)) {
         store(make_model_value<field_type>(std::forward<value_type>(value)));
     } else if constexpr (detail::is_ruvia_string<field_type> && std::is_convertible_v<value_type&&, std::string_view> && !std::is_same_v<raw_input_type, field_type>) {
         if constexpr (std::is_pointer_v<raw_input_type>) {
