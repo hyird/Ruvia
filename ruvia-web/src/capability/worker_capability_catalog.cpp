@@ -31,6 +31,27 @@ named_capability_index::named_capability_index(std::initializer_list<std::string
     seal();
 }
 
+named_capability_index::named_capability_index(named_capability_index&& other) noexcept :
+    aliases_(std::move(other.aliases_)),
+    default_index_(std::exchange(other.default_index_, std::nullopt)) {}
+
+named_capability_index& named_capability_index::operator=(const named_capability_index& other) {
+    // An in-place string copy can fail after replacing a prefix of the
+    // sorted table. Publish aliases and the cached default together.
+    if (this != &other) {
+        *this = named_capability_index(other);
+    }
+    return *this;
+}
+
+named_capability_index& named_capability_index::operator=(named_capability_index&& other) noexcept {
+    if (this != &other) {
+        aliases_ = std::move(other.aliases_);
+        default_index_ = std::exchange(other.default_index_, std::nullopt);
+    }
+    return *this;
+}
+
 void named_capability_index::add(std::string_view alias) {
     validate_capability_alias(alias, "worker capability alias must not be empty");
     if (alias == default_capability_alias) {

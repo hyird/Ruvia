@@ -1972,6 +1972,8 @@ HTTP/1 请求和响应头解析器按顺序合并同名 `Transfer-Encoding` 字�
 
 #### 7.4.3 `class multipart_parser` 与一次性解析
 
+分段的 `Content-Type` 和 `Content-Disposition` 即使包含未使用的扩展参数，也按属性名忽略大小写、分别检查续段。编号可乱序到达，但必须从 0 开始连续且不重复；`x*0` 与 `X*0*` 属于同一编号（[RFC 2231 §3](https://www.rfc-editor.org/rfc/rfc2231.html#section-3)）。未知传输编码的分段按 `application/octet-stream` 交付，只检查原 `Content-Type` 的字段语法，不重组其参数（[RFC 2045 §6.4](https://www.rfc-editor.org/rfc/rfc2045.html#section-6.4)）。
+
 分段的 `Content-Type: text/calendar` 可重复指定 `component` 和 `optinfo` 参数，但不能重复整个 `Content-Type` 字段。`method`、`component`、`optinfo` 在 MIME 续段重组和解码后逐项校验，值必须非空且仅含 ASCII 字母、数字或 `-`（[RFC 5545 §8.1](https://www.rfc-editor.org/rfc/rfc5545.html#section-8.1)）。
 
 | 成员 | 语义 |

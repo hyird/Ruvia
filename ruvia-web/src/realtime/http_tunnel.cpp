@@ -58,11 +58,11 @@ public:
         return memory_pin_ && (memory_pin_->state_->pool_ == nullptr || !memory_pin_->state_->tunnel()->output_.output_scope_.active());
     }
     void require() const {
-        if (closed_ || client_closed()) {
-            throw std::logic_error("capsule stream is closed");
-        }
         if (!worker_.is_current()) {
             throw std::logic_error("capsule stream requires its owner worker");
+        }
+        if (tunnel_ == nullptr || client_closed()) {
+            throw std::logic_error("capsule stream is closed");
         }
     }
     [[nodiscard]] bool tunnel_aborted() const noexcept {
@@ -141,18 +141,15 @@ public:
         abort_input(true);
     }
     void abort_input(bool malformed) noexcept {
-        if (closed_) {
+        lane_.require_current_worker();
+        if (tunnel_ == nullptr || client_closed()) {
             return;
         }
-        if (client_closed()) {
-            closed_ = true;
-            return;
+        // Abort ends I/O, not the adapter's lifetime. Cold operations must
+        // observe the same cancellation as an abort on the underlying tunnel.
+        if (!tunnel_aborted()) {
+            tunnel_->abort_(tunnel_->target_, malformed);
         }
-        if (!worker_.is_current()) {
-            std::terminate();
-        }
-        closed_ = true;
-        tunnel_->abort_(tunnel_->target_, malformed);
     }
     void clear_input() noexcept {
         input_ = {};
@@ -167,7 +164,6 @@ public:
         if (lane_.any_active()) {
             std::terminate();
         }
-        closed_ = true;
         lane_.scope().close();
         inbound_discard(payload_, payload_reservation_);
         client_payload_reservation_.clear();
@@ -295,7 +291,6 @@ public:
     http_client_in_flight_reservation client_held_capsules_reservation_{};
     std::size_t held_capsule_bytes_{0};
     std::uint64_t type_{};
-    bool closed_{};
     std::size_t references_{1};
     duplex_byte_lane lane_;
 };

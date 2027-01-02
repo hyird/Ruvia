@@ -15,6 +15,7 @@
 #include "ruvia/session.h"
 #include "ruvia/static_root.h"
 #include "ruvia/test_app.h"
+#include "ruvia/worker_capability.h"
 #include "worker_task_fixture.h"
 
 namespace {
@@ -58,6 +59,27 @@ private:
         co_return ruvia::response::text("unexpected write");
     }
 };
+
+TEST(Ruvia, capability_alias_assignment_retains_the_previous_index_on_allocation_failure) {
+    const std::string alias(96, 'z');
+    const ruvia::named_capability_index replacement{"api", alias};
+    ruvia::named_capability_index index{"cache", "default"};
+    bool failed = false;
+    fail_after = 0;
+    try {
+        index = replacement;
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    fail_after.reset();
+    ASSERT_TRUE(failed);
+    EXPECT_EQ(index.find("cache"), 0U);
+    EXPECT_EQ(index.find(), 1U);
+    EXPECT_FALSE(index.find("api"));
+    index = replacement;
+    EXPECT_FALSE(index.find());
+    EXPECT_EQ(index.find(alias), 1U);
+}
 
 TEST(Ruvia, session_failed_first_write_keeps_anonymous_payload_empty) {
     ruvia::test_app app;

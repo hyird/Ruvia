@@ -85,8 +85,25 @@ task<void> finish_delete(task<std::int64_t> op, std::size_t requested) {
     return redis.with_options(std::move(options)).del(heap_views);
 }
 
-task<void> clear_redis_pattern(redis_executor redis, std::string pattern, operation_options options) {
+task<void> clear_redis_pattern(redis_executor redis, std::string prefix, operation_options options) {
     const operation_deadline deadline_value(options.timeout_);
+    constexpr std::string_view metacharacters = "*?[]\\";
+    const auto prefix_size = prefix.size();
+    const auto first = prefix.find_first_of(metacharacters);
+    std::string escaped;
+    if (first != std::string::npos) {
+        escaped.reserve(prefix_size + 2);
+        escaped.append(prefix, 0, first);
+        for (const char ch : std::string_view(prefix).substr(first)) {
+            if (metacharacters.find(ch) != std::string_view::npos) {
+                escaped.push_back('\\');
+            }
+            escaped.push_back(ch);
+        }
+    }
+    auto& pattern = first == std::string::npos ? prefix : escaped;
+    pattern.push_back('*');
+    const std::string_view literal(prefix.data(), prefix_size);
     std::optional<redis_scan_cursor> cursor;
     try {
         do {
@@ -97,6 +114,12 @@ task<void> clear_redis_pattern(redis_executor redis, std::string pattern, operat
             }
             cursor = result->next_cursor();
             if (!result->entries().empty()) {
+                // A malformed SCAN page must never turn into an unrelated DEL.
+                for (const auto& key : result->entries()) {
+                    if (!key.starts_with(literal)) {
+                        throw db_error(backend_error_code::protocol_error, std::nullopt, "Redis query cache SCAN returned a key outside the requested prefix");
+                    }
+                }
                 const auto requested = result->entries().size();
                 auto deletion = start_redis_delete_batch(redis, result->entries(), remaining_cache_options(options, deadline_value));
                 result.reset();
@@ -109,26 +132,6 @@ task<void> clear_redis_pattern(redis_executor redis, std::string pattern, operat
     } catch (const redis_error& error) {
         throw translate_redis_cache_error(error);
     }
-}
-
-[[nodiscard]] std::string redis_prefix_pattern(std::string prefix) {
-    constexpr std::string_view metacharacters = "*?[]\\";
-    const auto first = prefix.find_first_of(metacharacters);
-    if (first == std::string::npos) {
-        prefix.push_back('*');
-        return prefix;
-    }
-    std::string pattern;
-    pattern.reserve(prefix.size() + 2);
-    pattern.append(prefix, 0, first);
-    for (const char ch : std::string_view(prefix).substr(first)) {
-        if (metacharacters.find(ch) != std::string_view::npos) {
-            pattern.push_back('\\');
-        }
-        pattern.push_back(ch);
-    }
-    pattern.push_back('*');
-    return pattern;
 }
 
 }  // namespace
@@ -219,7 +222,7 @@ public:
     }
 
     task<void> clear_prefix(std::string prefix, operation_options options) override {
-        return clear_redis_pattern(redis_, redis_prefix_pattern(std::move(prefix)), std::move(options));
+        return clear_redis_pattern(redis_, std::move(prefix), std::move(options));
     }
 
     bool accepts_entry_size(std::size_t encoded_bytes, std::size_t generation_count) const noexcept override {

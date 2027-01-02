@@ -349,11 +349,25 @@ TEST(Ruvia, multipart_ignored_parameters_allow_empty_encoded_continuations) {
         "Content-Type: text/plain; title*0*=utf-8''a; title*1*=\r\n\r\nx\r\n--b--\r\n";
     const auto options = make_options("b");
     expect_both_parsers(wire, options, std::array{expected_part{"file", "x", std::nullopt, "text/plain; title*0*=utf-8''a; title*1*="}});
-    for (const auto parameter : {"x=", "x*=", "x*0*=", "x*01*=", "x*1=", "x*a*=", "*1*=", "x*01=v", "x%y=v", "x'y=v", "x**=v", "x*a=v", "x*=missing", "x*0*=utf-8''bad%2", "x*1*=bad%GG", "x*1*=\"quoted\""}) {
+    for (const auto parameter : {"x=", "x*=", "x*0*=", "x*01*=", "x*1=", "x*a*=", "*1*=", "x*01=v", "x%y=v", "x'y=v", "x**=v", "x*a=v", "x*=missing", "x*0*=utf-8''bad%2", "x*1*=bad%GG", "x*1*=\"quoted\"", "x*1=b", "x*0=a; X*2=c", "x*0=a; X*0*=''b", "x*0=a; x=b", "x=a; X*0=b", "x*0=a; y*1=b", "x*64=a", "x*18446744073709551616=a"}) {
         SCOPED_TRACE(parameter);
         expect_both_fail("--b\r\nContent-Disposition: form-data; name=file; " + std::string(parameter) + "\r\n\r\nx\r\n--b--\r\n", options, http_status::bad_request, {}, "multipart_invalid_content_disposition", true);
         expect_both_fail("--b\r\nContent-Disposition: form-data; name=file\r\nContent-Type: text/plain; " + std::string(parameter) + "\r\n\r\nx\r\n--b--\r\n", options, http_status::bad_request, {}, "multipart_invalid_part_headers", true);
     }
+}
+
+TEST(Ruvia, multipart_counts_wire_sections_even_when_they_share_an_attribute) {
+    const auto options = make_options("b");
+    std::string fields = "--b\r\nContent-Disposition: form-data";
+    std::string name;
+    for (int i = 63; i >= 0; --i) {
+        const char letter = static_cast<char>('a' + i % 26);
+        fields += "; name*" + std::to_string(i) + "=" + letter;
+        name.insert(name.begin(), letter);
+    }
+    constexpr auto tail = "\r\n\r\nx\r\n--b--\r\n";
+    expect_both_parsers(fields + tail, options, std::array{expected_part{name, "x"}});
+    expect_both_fail(fields + "; extra=x" + tail, options, http_status::bad_request, {}, "multipart_invalid_content_disposition", true);
 }
 
 TEST(Ruvia, multipart_calendar_allows_repeated_components_and_optional_information) {

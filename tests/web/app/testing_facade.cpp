@@ -1274,13 +1274,20 @@ TEST(Ruvia, worker_capability_index_rejects_ambiguous_names_and_preserves_regist
     EXPECT_THROW((void)ruvia::named_capability_index({"api", "", "cache"}), std::invalid_argument);
     EXPECT_THROW((void)ruvia::named_capability_index({"api", "cache", "api"}), std::invalid_argument);
     std::string name = "z";
-    const ruvia::named_capability_index index{name, "default", "a"};
+    ruvia::named_capability_index source{name, "default", "a"};
     name = "changed";
+    auto index = std::move(source);
+    EXPECT_FALSE(source.find());
     EXPECT_EQ(index.find("z"), 0U);
     EXPECT_EQ(index.find(), 1U);
     EXPECT_EQ(index.find("a"), 2U);
     EXPECT_FALSE(index.find(name));
-    EXPECT_FALSE(ruvia::named_capability_index({"api"}).find());
+    ruvia::named_capability_index other{"api"};
+    EXPECT_FALSE(other.find());
+    other = std::move(index);
+    EXPECT_FALSE(index.find());
+    EXPECT_EQ(other.find(), 1U);
+    EXPECT_FALSE(other.find("api"));
 }
 
 struct ext_events final {

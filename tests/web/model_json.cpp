@@ -864,6 +864,21 @@ TEST(Ruvia, model_defaults_and_predicates_wait_for_complete_input_across_decoder
     EXPECT_EQ(predicate_evaluations, 5U);
 }
 
+TEST(Ruvia, model_json_index_depth_limit_applies_to_empty_containers) {
+    ruvia::model_array<nullable_node> wrapped;
+    auto& root = wrapped.emplace_back();
+    auto* leaf = &root;
+    for (std::size_t depth = 0; depth < ruvia::max_json_depth; depth += 2) {
+        leaf = &leaf->ensure<"children">().emplace_back();
+    }
+    const auto indexed = ruvia::json_value::from(root);
+    EXPECT_EQ(indexed.view(), ruvia::to_json(root));
+
+    EXPECT_THROW((void)ruvia::json_value::from(wrapped), std::length_error);
+    (void)leaf->ensure<"children">();
+    EXPECT_THROW((void)ruvia::json_object(root), std::length_error);
+}
+
 TEST(Ruvia, model_null_fields_obey_json_depth_limits) {
     std::string tree = R"({"children":null})";
     for (std::size_t depth = 1; depth + 2 <= ruvia::max_json_depth; depth += 2) {

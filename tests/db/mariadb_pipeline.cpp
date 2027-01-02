@@ -573,6 +573,28 @@ TEST(Ruvia, db_mariadb_pipeline_concurrency_errors_procedures_and_explicit_batch
     }
 }
 
+TEST(Ruvia, db_mariadb_stream_protocol_failure_retires_connection) {
+    using namespace ruvia;
+    using mariadb_pipeline_test::peer_type;
+    using mariadb_pipeline_test::reply;
+    peer_type peer(std::vector<reply>{{.error_ = "Malformed packet", .code_ = 2027, .sql_state_ = "HY000"}, {.rows_ = {"fresh"}}},
+        peer_type::after_startup::reaccept);
+    test::run_db_client(peer.config(db_driver::mariadb), {}, [](db_client& client) -> task<void> {
+        const auto db = client.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+        try {
+            (void)co_await db.query_stream("SELECT v FROM broken");
+            ADD_FAILURE() << "stream accepted a malformed packet";
+        } catch (const db_error& error) {
+            EXPECT_EQ(error.code(), backend_error_code::protocol_error);
+            EXPECT_EQ(error.kind(), db_error_kind::protocol_mismatch);
+            EXPECT_EQ(error.vendor_code(), 2027);
+        }
+        const auto rows = co_await db.query("SELECT v FROM fresh");
+        EXPECT_TRUE(rows.size() == 1U && rows.front().at("v").as<std::string_view>() == "fresh");
+    });
+    EXPECT_EQ(peer.startups(), 2U);
+}
+
 TEST(Ruvia, db_mariadb_stream_deadlines_session_state_and_pipeline_reuse) {
     using namespace ruvia;
     using mariadb_pipeline_test::peer_type;

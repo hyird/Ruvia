@@ -51,6 +51,11 @@ struct named_capability_definition final {
 class named_capability_index final {
 public:
     explicit named_capability_index(std::initializer_list<std::string_view> aliases);
+    named_capability_index(const named_capability_index&) = default;
+    named_capability_index(named_capability_index&& other) noexcept;
+    named_capability_index& operator=(const named_capability_index& other);
+    named_capability_index& operator=(named_capability_index&& other) noexcept;
+    ~named_capability_index() = default;
 
     template <typename entries_type>
         requires requires(const entries_type& entries) { entries.size(); entries.begin()->alias_; }

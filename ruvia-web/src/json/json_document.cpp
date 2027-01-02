@@ -1281,9 +1281,6 @@ json_indexing_wire_sink::~json_indexing_wire_sink() = default;
 
 void json_indexing_wire_sink::begin_object() {
     auto& state = *block_->builder_;
-    if (state.depth_ >= state.open_nodes_.size()) {
-        throw std::runtime_error("JSON nesting depth exceeded");
-    }
     const auto index = allocate_indexing_node(*block_, prepare_indexing_value_slot(wire_, *block_), json_index_node(json_node_kind::object));
     state.open_nodes_[state.depth_++] = index;
     wire_.push_back('{');
@@ -1299,9 +1296,6 @@ void json_indexing_wire_sink::end_object() {
 
 void json_indexing_wire_sink::begin_array() {
     auto& state = *block_->builder_;
-    if (state.depth_ >= state.open_nodes_.size()) {
-        throw std::runtime_error("JSON nesting depth exceeded");
-    }
     const auto index = allocate_indexing_node(*block_, prepare_indexing_value_slot(wire_, *block_), json_index_node(json_node_kind::array));
     state.open_nodes_[state.depth_++] = index;
     wire_.push_back('[');

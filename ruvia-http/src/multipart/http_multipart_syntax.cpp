@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -10,6 +9,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 #include "fields/http_field_text.h"
@@ -57,15 +57,15 @@ namespace {
 
 struct mime_parameter final {
     std::string_view attribute_;
-    std::string_view index_;
+    std::optional<std::size_t> index_;
     std::string_view text_;
     std::size_t decoded_size_;
     bool encoded_;
 };
 
-// RFC 2231 §7 (errata 477, 7326): validate each section before deciding
-// whether its attribute is useful. Only reassembly needs a bounded index.
-[[nodiscard]] std::optional<mime_parameter> consume_mime_parameter(std::string_view key, std::string_view& input) noexcept {
+// RFC 2231 §§3, 7 (errata 477, 7326): opaque parts only need the wire
+// syntax. All other sections must fit a sequence within the field limit.
+[[nodiscard]] std::optional<mime_parameter> consume_mime_parameter(std::string_view key, std::string_view& input, bool opaque) noexcept {
     const auto attribute = key.substr(0, key.find_first_of("*'%"));
     auto suffix = key.substr(attribute.size());
     if (attribute.empty() || (!suffix.empty() && !suffix.starts_with('*'))) {
@@ -75,10 +75,21 @@ struct mime_parameter final {
     if (encoded) {
         suffix.remove_suffix(1);
     }
+    std::optional<std::size_t> index;
     if (!suffix.empty()) {
         suffix.remove_prefix(1);
-        if (suffix.empty() || (suffix.size() > 1 && suffix.starts_with('0')) || suffix.find_first_not_of("0123456789") != std::string_view::npos) {
+        if (suffix.empty() || (suffix.size() > 1 && suffix.starts_with('0'))) {
             return std::nullopt;
+        }
+        if (opaque) {
+            if (suffix.find_first_not_of("0123456789") != std::string_view::npos) {
+                return std::nullopt;
+            }
+        } else {
+            index = parse_integer<std::size_t>(suffix);
+            if (!index || *index >= max_mime_parameters) {
+                return std::nullopt;
+            }
         }
     }
     if (!encoded && input.starts_with('"')) {
@@ -93,14 +104,14 @@ struct mime_parameter final {
         }
         const auto text = input.substr(1, quoted.consumed() - 2);
         input.remove_prefix(quoted.consumed());
-        return mime_parameter{attribute, suffix, text, size, false};
+        return mime_parameter{attribute, index, text, size, false};
     }
     auto text = http_consume_mime_token(input);
     if (!encoded) {
         if (text.empty()) {
             return std::nullopt;
         }
-        return mime_parameter{attribute, suffix, text, text.size(), false};
+        return mime_parameter{attribute, index, text, text.size(), false};
     }
     if (suffix.empty() || suffix == "0") {
         // The initial section requires both separators, even if charset
@@ -131,33 +142,51 @@ struct mime_parameter final {
             return std::nullopt;
         }
     }
-    return mime_parameter{attribute, suffix, text, size, true};
+    return mime_parameter{attribute, index, text, size, true};
 }
 
+enum class mime_context { ordinary,
+    calendar,
+    disposition };
+
 template <typename visitor_type>
-[[nodiscard]] bool http_visit_mime_parameters(std::string_view input, visitor_type&& visit, bool calendar = false) noexcept {
+[[nodiscard]] bool http_visit_mime_parameters(std::string_view input, visitor_type&& visit, mime_context context = mime_context::ordinary) noexcept {
+    constexpr bool opaque = std::is_same_v<visitor_type, std::nullptr_t>;
     http_mime_parameter_names parameter_names;
     while (http_consume_mime_spacing(input)) {
         if (input.empty()) {
-            return true;
+            return parameter_names.complete();
         }
         if (!http_consume_mime_separator(input, ';')) {
             return false;
         }
         const auto name = http_consume_mime_token(input);
-        if (name.empty() || !parameter_names.record(name, calendar && repeatable_calendar_parameter(name)) || !http_consume_mime_spacing(input) || !http_consume_mime_separator(input, '=')) {
+        if (name.empty() || !http_consume_mime_spacing(input) || !http_consume_mime_separator(input, '=')) {
             return false;
         }
-        const auto parameter = consume_mime_parameter(name, input);
-        if (!parameter || !visit(*parameter)) {
+        const auto parameter = consume_mime_parameter(name, input, opaque);
+        if (!parameter) {
             return false;
+        }
+        // RFC 7578 §§4.2, 5.1.3: an ignored standalone filename* does
+        // not participate in the filename sequence.
+        if (opaque || (context == mime_context::disposition && http_ascii_equals_ignore_case(name, "filename*"))) {
+            if (!parameter_names.record(name, {}, context == mime_context::calendar && repeatable_calendar_parameter(name))) {
+                return false;
+            }
+            continue;
+        }
+        if constexpr (!opaque) {
+            const auto attribute = parameter->attribute_;
+            if (!parameter_names.record(attribute, parameter->index_, context == mime_context::calendar && repeatable_calendar_parameter(attribute)) || !visit(*parameter)) {
+                return false;
+            }
         }
     }
     return false;
 }
 
-// RFC 2231 §§3–4, 7: sections arrive in any order, start at zero and
-// cannot skip or repeat an index, even with a different encoding marker.
+// The visitor validates section sets before any assembled value is read.
 struct message_parameter final {
     struct section final {
         const char* data_;
@@ -165,39 +194,17 @@ struct message_parameter final {
         bool encoded_;
     };
     std::array<section, max_mime_parameters> sections_;
-    std::uint64_t seen_{0};
-    bool standalone_{false};
+    std::size_t count_{0};
     std::size_t decoded_size_{0};
 
-    [[nodiscard]] bool consume(const mime_parameter& parameter) noexcept {
-        if (standalone_ || (parameter.index_.empty() && seen_ != 0)) {
-            return false;
-        }
-        standalone_ = parameter.index_.empty();
-        std::size_t index = 0;
-        if (!standalone_) {
-            const auto position = parse_integer<std::size_t>(parameter.index_);
-            if (!position || *position >= max_mime_parameters) {
-                return false;
-            }
-            index = *position;
-        }
-        const auto bit = std::uint64_t{1} << index;
-        if ((seen_ & bit) != 0) {
-            return false;
-        }
+    void consume(const mime_parameter& parameter) noexcept {
+        ++count_;
         decoded_size_ += parameter.decoded_size_;
-        seen_ |= bit;
-        sections_[index] = {parameter.text_.data(), parameter.text_.size(), parameter.encoded_};
-        return true;
-    }
-
-    [[nodiscard]] bool has_gap() const noexcept {
-        return (seen_ & (seen_ + 1)) != 0;
+        sections_[parameter.index_.value_or(0)] = {parameter.text_.data(), parameter.text_.size(), parameter.encoded_};
     }
 
     [[nodiscard]] bool complete() const noexcept {
-        return decoded_size_ != 0 && !has_gap();
+        return decoded_size_ != 0;
     }
 
     // Read the validated sections in order without concatenating them.
@@ -252,12 +259,12 @@ struct message_parameter final {
     };
 
     [[nodiscard]] cursor begin_value() const noexcept {
-        return {std::span(sections_).first(static_cast<std::size_t>(std::popcount(seen_)))};
+        return {std::span(sections_).first(count_)};
     }
 
     [[nodiscard]] multipart_disposition::text disposition_value() const {
         const auto& first = sections_.front();
-        if (seen_ == 1 && first.size_ == decoded_size_) {
+        if (count_ == 1 && first.size_ == decoded_size_) {
             return std::string_view(first.data_, first.size_);
         }
         std::string result;
@@ -288,23 +295,25 @@ struct message_parameter final {
     const bool valid = http_visit_mime_parameters(input, [&](const mime_parameter& parameter) noexcept {
         const auto name = parameter.attribute_;
         if (http_ascii_equals_ignore_case(name, "method")) {
-            return method.consume(parameter);
+            method.consume(parameter);
+            return true;
         }
         if (!repeatable_calendar_parameter(name)) {
             return true;
         }
         // Each standalone occurrence is independent of continued values.
-        if (parameter.index_.empty()) {
+        if (!parameter.index_) {
             const message_parameter::section section{parameter.text_.data(), parameter.text_.size(), parameter.encoded_};
             return valid_calendar_token({std::span(&section, 1)});
         }
-        return (http_ascii_equals_ignore_case(name, "component") ? component : optinfo).consume(parameter);
-    }, true);
+        (http_ascii_equals_ignore_case(name, "component") ? component : optinfo).consume(parameter);
+        return true;
+    }, mime_context::calendar);
     if (!valid) {
         return false;
     }
     for (const auto* field : {&method, &component, &optinfo}) {
-        if (field->seen_ != 0 && (field->has_gap() || !valid_calendar_token(field->begin_value()))) {
+        if (field->count_ != 0 && !valid_calendar_token(field->begin_value())) {
             return false;
         }
     }
@@ -487,7 +496,8 @@ struct decimal_count final {
     return http_visit_mime_parameters(input, [fields](const mime_parameter& parameter) noexcept {
         for (const auto& [field, value] : fields) {
             if (http_ascii_equals_ignore_case(parameter.attribute_, field)) {
-                return value.consume(parameter);
+                value.consume(parameter);
+                break;
             }
         }
         return true;
@@ -546,14 +556,14 @@ struct decimal_count final {
 [[nodiscard]] bool valid_message_parameters(std::string_view input, bool partial) noexcept {
     if (partial) {
         message_parameter id, number, total;
-        return collect_mime_parameters(input, {{"id", id}, {"number", number}, {"total", total}}) && id.complete() && !number.has_gap() && !total.has_gap() && valid_fragment_numbers(number.begin_value(), total.begin_value());
+        return collect_mime_parameters(input, {{"id", id}, {"number", number}, {"total", total}}) && id.complete() && valid_fragment_numbers(number.begin_value(), total.begin_value());
     }
     // Access-Type can follow its dependent parameters or span MIME sections.
     std::optional<external_body_requirements> keys;
     {
         message_parameter access, permission, mode, size;
         if (!collect_mime_parameters(input, {{"access-type", access}, {"permission", permission}, {"mode", mode}, {"size", size}}) ||
-            !access.complete() || permission.has_gap() || mode.has_gap() || size.has_gap()) {
+            !access.complete()) {
             return false;
         }
         keys = external_body_parameters(access.begin_value(), permission.begin_value(), mode.begin_value(), size.begin_value());
@@ -614,13 +624,11 @@ struct decimal_count final {
     const bool valid = http_visit_mime_parameters(input, [&](const mime_parameter& parameter) noexcept {
         const auto name = parameter.attribute_;
         if (http_ascii_equals_ignore_case(name, "boundary")) {
-            return boundary.consume(parameter);
-        }
-        if (required.names_media_type(name)) {
-            return media_type.consume(parameter);
-        }
-        if (required.micalg_ && http_ascii_equals_ignore_case(name, "micalg")) {
-            return micalg.consume(parameter);
+            boundary.consume(parameter);
+        } else if (required.names_media_type(name)) {
+            media_type.consume(parameter);
+        } else if (required.micalg_ && http_ascii_equals_ignore_case(name, "micalg")) {
+            micalg.consume(parameter);
         }
         return true;
     });
@@ -844,9 +852,12 @@ bool valid_mime_media_type(std::string_view value, const multipart_boundary& enc
     }
     // RFC 2045 §6.4: an unknown transfer encoding makes the part opaque.
     // Still check the field syntax, but do not interpret its parameters.
-    const bool opaque = encoding == mime_transfer_encoding::unknown;
-    const bool multipart = !opaque && http_ascii_equals_ignore_case(type, "multipart");
-    const bool message = !opaque && http_ascii_equals_ignore_case(type, "message");
+    if (encoding == mime_transfer_encoding::unknown) {
+        const bool calendar = http_ascii_equals_ignore_case(type, "text") && http_ascii_equals_ignore_case(subtype, "calendar");
+        return http_visit_mime_parameters(value, nullptr, calendar ? mime_context::calendar : mime_context::ordinary);
+    }
+    const bool multipart = http_ascii_equals_ignore_case(type, "multipart");
+    const bool message = http_ascii_equals_ignore_case(type, "message");
     const auto is = [subtype](std::string_view name) noexcept {
         return http_ascii_equals_ignore_case(subtype, name);
     };
@@ -862,43 +873,42 @@ bool valid_mime_media_type(std::string_view value, const multipart_boundary& enc
     const auto optional_parameter = [value](std::string_view name, auto valid) noexcept {
         message_parameter parameter;
         return collect_mime_parameters(value, {{name, parameter}}) &&
-            (parameter.seen_ == 0 || (parameter.complete() && valid(parameter.begin_value())));
+            (parameter.count_ == 0 || (parameter.complete() && valid(parameter.begin_value())));
     };
-    if (!opaque && is("atom+xml") && http_ascii_equals_ignore_case(type, "application")) {
+    if (is("atom+xml") && http_ascii_equals_ignore_case(type, "application")) {
         return optional_parameter("type", valid_atom_type);
     }
-    if (!opaque && text && is("csv")) {
+    if (text && is("csv")) {
         return optional_parameter("header", valid_csv_header);
     }
-    if (!opaque && text && is("markdown")) {
+    if (text && is("markdown")) {
         message_parameter charset, variant;
         return collect_mime_parameters(value, {{"charset", charset}, {"variant", variant}}) && charset.complete() &&
-            (variant.seen_ == 0 || (!variant.has_gap() && valid_markdown_variant(variant.begin_value())));
+            (variant.count_ == 0 || valid_markdown_variant(variant.begin_value()));
     }
-    if (!opaque && text && is("vcard")) {
+    if (text && is("vcard")) {
         return optional_parameter("charset", [](message_parameter::cursor input) noexcept {
             return input.equals_lowercase("utf-8");
         });
     }
-    const bool calendar = text && is("calendar");
-    if (calendar && !opaque) {
+    if (text && is("calendar")) {
         return valid_calendar_parameters(value);
     }
-    if (!opaque && is("http") && (message || http_ascii_equals_ignore_case(type, "application"))) {
+    if (is("http") && (message || http_ascii_equals_ignore_case(type, "application"))) {
         if (message && encoding == mime_transfer_encoding::encoded) {
             return false;
         }
         message_parameter version, kind;
         return collect_mime_parameters(value, {{"version", version}, {"msgtype", kind}}) &&
-            (version.seen_ == 0 || (version.complete() && valid_encapsulated_version(version.begin_value()))) &&
-            (kind.seen_ == 0 || (kind.complete() && valid_encapsulated_kind(kind.begin_value())));
+            (version.count_ == 0 || valid_encapsulated_version(version.begin_value())) &&
+            (kind.count_ == 0 || valid_encapsulated_kind(kind.begin_value()));
     }
     // RFC 6533 §6.3 forbids even an explicit UTF-8 charset on global-headers.
     // The attribute excludes RFC 2231 encoding and continuation suffixes.
     const bool global_headers = message && is("global-headers");
     const bool valid = http_visit_mime_parameters(value, [global_headers](const mime_parameter& parameter) noexcept {
         return !global_headers || !http_ascii_equals_ignore_case(parameter.attribute_, "charset");
-    }, calendar);
+    });
     if (!valid) {
         return false;
     }
@@ -1088,23 +1098,20 @@ tl::expected<multipart_disposition, multipart_parse_error> parse_multipart_dispo
     message_parameter name, filename;
     const bool valid = http_visit_mime_parameters(disposition, [&](const mime_parameter& parameter) noexcept {
         if (http_ascii_equals_ignore_case(parameter.attribute_, "name")) {
-            return name.consume(parameter);
-        }
-        // RFC 7578 §§4.2, 5.1.3: ignore standalone filename*, but recover
-        // numbered MIME continuations without guessing a character set.
-        if ((!parameter.encoded_ || !parameter.index_.empty()) && http_ascii_equals_ignore_case(parameter.attribute_, "filename")) {
-            return filename.consume(parameter);
+            name.consume(parameter);
+        } else if (http_ascii_equals_ignore_case(parameter.attribute_, "filename")) {
+            filename.consume(parameter);
         }
         return true;
-    });
-    if (!valid || name.has_gap() || filename.has_gap()) {
+    }, mime_context::disposition);
+    if (!valid) {
         return tl::unexpected(multipart_parse_error::invalid_content_disposition);
     }
-    if (!name.seen_) {
+    if (!name.count_) {
         return tl::unexpected(multipart_parse_error::missing_field_name);
     }
 
-    return multipart_disposition{name.disposition_value(), filename.seen_ ? std::optional(filename.disposition_value()) : std::nullopt};
+    return multipart_disposition{name.disposition_value(), filename.count_ ? std::optional(filename.disposition_value()) : std::nullopt};
 }
 
 }  // namespace ruvia::detail

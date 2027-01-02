@@ -974,7 +974,12 @@ void validate_mariadb_sql_length(std::size_t length) {
 
 db_error mariadb_error(std::string_view operation, unsigned int native_code, const char* sql_state, const char* message, backend_error_code error_code) {
     const bool library_text = error_code == backend_error_code::connect_failed || native_code == 0 || (native_code >= CR_MIN_ERROR && native_code <= CR_MAX_ERROR) || (native_code >= CER_MIN_ERROR && native_code <= CER_MAX_ERROR);
-    if (error_code == backend_error_code::command_failed && (native_code == CR_SERVER_GONE_ERROR || native_code == CR_SERVER_LOST || native_code == CR_ERR_NET_READ || native_code == CR_ERR_NET_WRITE || session_ended(native_code))) {
+    // Connector protocol failures do not establish a drained SQL rejection.
+    // In particular, an interrupted COMMIT can still have taken effect.
+    if ((error_code == backend_error_code::command_failed || error_code == backend_error_code::io_error) &&
+        (native_code == CR_MALFORMED_PACKET || native_code == CR_COMMANDS_OUT_OF_SYNC)) {
+        error_code = backend_error_code::protocol_error;
+    } else if (error_code == backend_error_code::command_failed && (native_code == CR_SERVER_GONE_ERROR || native_code == CR_SERVER_LOST || native_code == CR_ERR_NET_READ || native_code == CR_ERR_NET_WRITE || session_ended(native_code))) {
         error_code = backend_error_code::io_error;
     }
     const std::string_view state_view = (sql_state != nullptr && sql_state[0] != '\0') ? std::string_view(sql_state) : std::string_view{};

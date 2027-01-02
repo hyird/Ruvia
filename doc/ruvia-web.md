@@ -338,6 +338,8 @@ ruvia::task<void> run_on_worker(ruvia::worker_ref worker, std::size_t& result) {
 
 默认别名为 `default`。`bind_client` 只借用左值客户端，要求 `worker()` 不抛且返回 `const worker_ref&`，别名不能借临时字符串。`worker_capability_runtime` 必须活过 `start()` / `stop()`；`close_now()` 只请求关闭。就绪前或关闭后的注册表视图不再连接客户端。
 
+`named_capability_index` 移动后，源索引不再保留默认别名。复制赋值若因分配失败而抛出异常，目标索引原有的别名和注册顺序不变。
+
 <a id="api-log-h"></a>
 
 ### 4.6 `log.h`：结构化日志

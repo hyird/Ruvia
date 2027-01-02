@@ -193,7 +193,7 @@ TEST(Ruvia, http2_websocket_negotiation_owns_offer_fields) {
 
     // The generic API still accepts a complete application-supplied offer.
     constexpr std::array fields{ruvia::http_header_view{"sec-websocket-version", "13"}, ruvia::http_header_view{"sec-websocket-protocol", "chat"}};
-    ASSERT_EQ(client.submit_request_head({.method_ = "CONNECT", .protocol_ = "websocket", .authority_ = "example.test", .target_ = "/ws", .headers_ = fields}).value(), 1U);
+    ASSERT_EQ(require_http2(client.submit_request_head({.method_ = "CONNECT", .protocol_ = "websocket", .authority_ = "example.test", .target_ = "/ws", .headers_ = fields})), 1U);
 }
 
 TEST(Ruvia, http2_masque_protocol_uses_registered_spelling_without_changing_other_extensions) {
@@ -238,7 +238,7 @@ TEST(Ruvia, http2_tunnel_headers_retry_after_peer_limit_change) {
         EXPECT_TRUE(rejected_with(open(), ruvia::http_submit_status::invalid_message));
         EXPECT_FALSE(peers.client_.wants_write());
         apply_peer_header_limit(peers.client_, 1024);
-        ASSERT_EQ(open().value(), 1U);
+        ASSERT_EQ(require_http2(open()), 1U);
         peers.to_server();
         const auto head = take_request_head(peers.server_);
         ASSERT_TRUE(head.has_value());
@@ -488,8 +488,8 @@ TEST(Ruvia, http2_goaway_cannot_exclude_a_response_crossing_a_client_reset) {
         auto client = client_without_preface();
         ASSERT_EQ(feed_wire(client, settings_frame()), ruvia::http2_feed_status::accepted);
         const ruvia::http_request_head_view request{.method_ = "POST", .authority_ = "example.test"};
-        ASSERT_EQ(client.submit_request_head(request).value(), 1U);
-        ASSERT_EQ(client.submit_request_head(request).value(), 3U);
+        ASSERT_EQ(require_http2(client.submit_request_head(request)), 1U);
+        ASSERT_EQ(require_http2(client.submit_request_head(request)), 3U);
         (void)take_frames(client);
 
         const auto headers = make_frame(ruvia::http2_frame_type::headers, flag_end_stream, 3, status_block("200"));
@@ -1248,8 +1248,8 @@ TEST(Ruvia, http2_wire_observers_preserve_raw_frames_hpack_and_extensions) {
         EXPECT_EQ(obs.frames_.size(), 2U);
     }
     const std::array<std::string_view, 1> origins{"https://example.test"};
-    const auto origin_frame = ruvia::encode_http2_origin_frame(origins).value();
-    const auto altsvc_frame = ruvia::encode_http2_alternative_service_frame(0, origins[0], "h3=\":443\"").value();
+    const auto origin_frame = require_http2(ruvia::encode_http2_origin_frame(origins));
+    const auto altsvc_frame = require_http2(ruvia::encode_http2_alternative_service_frame(0, origins[0], "h3=\":443\""));
     auto adv_wire = settings_frame();
     const auto payload = ruvia::as_chars(origin_frame).substr(ruvia::http2_frame_header_bytes);
     append_frame(adv_wire, ruvia::http2_frame_type::origin, 0x08, 0, payload);
@@ -1343,14 +1343,14 @@ TEST(Ruvia, http2_alternative_service_on_open_request_and_websocket_client_valid
         auto client = websocket_client_connection();
         ruvia::websocket_client_negotiation neg({});
         const std::array headers{ruvia::http_header_view{"x-trace", "borrowed"}};
-        const auto id = client.submit_websocket_request_head(neg, "https", "example.test", "/ws", headers).value();
+        const auto id = require_http2(client.submit_websocket_request_head(neg, "https", "example.test", "/ws", headers));
         const auto fed = feed_and_log(client, make_frame(ruvia::http2_frame_type::headers, flag_end_headers, id, status_block("200", {{name, value}})));
         EXPECT_TRUE(ruvia::validate_extended_connect_websocket_client_response(neg, fed.log_.responses_[0].head_, ruvia::http_stream_end::keep_open).has_value());
     }
     for (const bool end_on_headers : {false, true}) {
         auto client = websocket_client_connection();
         ruvia::websocket_client_negotiation neg({});
-        const auto id = client.submit_websocket_request_head(neg, "https", "example.test", "/ws").value();
+        const auto id = require_http2(client.submit_websocket_request_head(neg, "https", "example.test", "/ws"));
         auto wire = make_frame(ruvia::http2_frame_type::headers, end_on_headers ? flag_end_headers | flag_end_stream : flag_end_headers, id, status_block("200"));
         if (!end_on_headers) {
             append_frame(wire, ruvia::http2_frame_type::data, flag_end_stream, id, std::string_view("\x88\x05\x03\xe8"
@@ -1361,6 +1361,7 @@ TEST(Ruvia, http2_alternative_service_on_open_request_and_websocket_client_valid
         EXPECT_EQ(fed.log_.responses_[0].stream_ended_, end_on_headers);
         const auto res = ruvia::validate_extended_connect_websocket_client_response(neg, fed.log_.responses_[0].head_, end_on_headers ? ruvia::http_stream_end::end_stream : ruvia::http_stream_end::keep_open);
         if (end_on_headers) {
+            ASSERT_FALSE(res);
             EXPECT_EQ(res.error(), ruvia::websocket_client_handshake_error::stream_closed);
         } else {
             EXPECT_TRUE(res.has_value() && fed.log_.sequence_ == "HTX");

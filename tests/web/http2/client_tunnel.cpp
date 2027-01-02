@@ -307,6 +307,12 @@ TEST(Ruvia, http2_client_tunnel_and_capsule_lifecycle) {
                     EXPECT_TRUE(empty && empty->type() == 0 && empty->text().empty());
                     check_client(co_await stream.finish());
                     EXPECT_FALSE(unwrap_client(co_await stream.read()).has_value());
+                    auto late_read = stream.read();
+                    stream.abort();
+                    const auto aborted = co_await std::move(late_read);
+                    EXPECT_TRUE(!aborted && aborted.error() == std::errc::operation_canceled);
+                    const auto finished = co_await stream.finish();
+                    EXPECT_TRUE(!finished && finished.error() == std::errc::operation_canceled);
                 }
                 {
                     auto plain = unwrap_client(co_await origin.connect("proxy.test").protocol("test-no-datagrams").target("/no-datagrams").open());

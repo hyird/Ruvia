@@ -460,7 +460,7 @@ TEST(Ruvia, http2_public_client_informational_response_contracts) {
     // 2. 103 metadata (Content-Length/Trailer/Date) does not frame or leak into final responses.
     for (const std::string_view length : {"0", "123"}) {
         auto client = prepared_client();
-        ASSERT_EQ(*client.submit_request_head({.authority_ = "example.test"}), 3U);
+        ASSERT_EQ(require_http2(client.submit_request_head({.authority_ = "example.test"})), 3U);
         auto wire = settings_frame();
         append_header_section(wire, 1, status_block("103", {{"content-length", length}, {"trailer", "x-checksum"}, {"date", "Sun, 06 Nov 1994 08:49:37 GMT"}, {"date", "Mon, 07 Nov 1994 08:49:37 GMT"}}), false, true);
         append_response(wire, 1, "200", "abc");
@@ -509,7 +509,7 @@ TEST(Ruvia, http2_public_client_informational_response_contracts) {
 TEST(Ruvia, http2_empty_data_requires_a_final_response_head) {
     for (const bool padded : {false, true}) {
         auto client = prepared_client();
-        ASSERT_EQ(client.submit_request_head({.authority_ = "example.test"}).value(), 3U);
+        ASSERT_EQ(require_http2(client.submit_request_head({.authority_ = "example.test"})), 3U);
         auto wire = settings_frame();
         append_header_section(wire, 1, status_block("103"), false, false);
         append_frame(wire, ruvia::http2_frame_type::data, padded ? flag_padded : std::uint8_t{0}, 1, padded ? std::string_view("\x01\x00", 2) : std::string_view{});

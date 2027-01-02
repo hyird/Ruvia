@@ -35,6 +35,14 @@ inline constexpr std::uint8_t flag_end_headers = 0x4;
 inline constexpr std::uint8_t flag_padded = 0x8;
 inline constexpr std::uint8_t flag_priority = 0x20;
 
+template <typename value_type, typename error_type>
+[[nodiscard]] value_type require_http2(tl::expected<value_type, error_type>&& result) {
+    if (!result) {
+        throw std::logic_error("HTTP/2 test operation failed with error " + std::to_string(static_cast<unsigned>(result.error())));
+    }
+    return *std::move(result);
+}
+
 struct connected_peers final {
     http2_connection client_;
     http2_connection server_;
@@ -75,12 +83,9 @@ struct http2_pair final {
     }
 
     [[nodiscard]] http_stream_id send_request(http_request_head_view head = {.authority_ = "example.test"}) {
-        const auto id = client_.submit_request_head(head);
-        if (!id) {
-            throw std::logic_error("test request submission failed");
-        }
+        const auto id = require_http2(client_.submit_request_head(head));
         to_server();
-        return *id;
+        return id;
     }
 };
 
@@ -599,10 +604,7 @@ inline void append_response(std::string& wire, std::uint32_t stream_id, std::str
 
 [[nodiscard]] inline http2_connection prepared_client(std::string_view method = "GET") {
     auto client = client_without_preface();
-    const auto submitted = client.submit_request_head(http_request_head_view{.method_ = method, .scheme_ = "https", .authority_ = "example.test", .target_ = "/"});
-    if (!submitted) {
-        throw std::logic_error("test request was not submitted");
-    }
+    (void)require_http2(client.submit_request_head(http_request_head_view{.method_ = method, .scheme_ = "https", .authority_ = "example.test", .target_ = "/"}));
     (void)drain_output(client);
     return client;
 }

@@ -475,6 +475,7 @@ private:
 };
 
 inline constexpr std::size_t max_mime_parameters = 64;
+static_assert(max_mime_parameters <= std::numeric_limits<std::uint64_t>::digits);
 
 // RFC 5545 §8.1 permits these parameters to repeat on text/calendar.
 [[nodiscard]] inline bool repeatable_calendar_parameter(std::string_view name) noexcept {
@@ -485,19 +486,36 @@ inline constexpr std::size_t max_mime_parameters = 64;
 // uniqueness, not the same whitespace, token or filename grammar.
 class http_mime_parameter_names final {
 public:
-    [[nodiscard]] bool record(std::string_view name, bool repeatable = false) noexcept {
-        if (!repeatable) {
-            for (std::size_t index = 0; index < size_; ++index) {
-                const auto& previous = names_[index];
-                if (http_ascii_equals_ignore_case({previous.data_, previous.size_}, name)) {
-                    return false;
-                }
-            }
-        }
-        if (size_ == names_.size()) {
+    [[nodiscard]] bool record(std::string_view name, std::optional<std::size_t> section = {}, bool repeatable = false) noexcept {
+        if (count_ == max_mime_parameters) {
             return false;
         }
-        names_[size_++] = {name.data(), name.size()};
+        ++count_;
+        if (!section && repeatable) {
+            return true;
+        }
+        // A zero mask denotes a standalone value. Numbered sections share
+        // the same attribute regardless of the encoding marker (RFC 2231 §3).
+        const auto bit = section ? std::uint64_t{1} << *section : 0;
+        for (auto& previous : std::span(names_).first(size_)) {
+            if (http_ascii_equals_ignore_case({previous.data_, previous.size_}, name)) {
+                if (!section || !previous.sections_ || (previous.sections_ & bit)) {
+                    return false;
+                }
+                previous.sections_ |= bit;
+                return true;
+            }
+        }
+        names_[size_++] = {name.data(), name.size(), bit};
+        return true;
+    }
+
+    [[nodiscard]] bool complete() const noexcept {
+        for (const auto& name : std::span(names_).first(size_)) {
+            if ((name.sections_ & (name.sections_ + 1)) != 0) {
+                return false;
+            }
+        }
         return true;
     }
 
@@ -506,9 +524,11 @@ private:
     struct name_ref final {
         const char* data_;
         std::size_t size_;
+        std::uint64_t sections_;
     };
     std::array<name_ref, max_mime_parameters> names_;
     std::size_t size_ = 0;
+    std::size_t count_ = 0;
 };
 
 // Cache-Control and Alt-Svc ma accept an optionally DQUOTE-wrapped

@@ -249,8 +249,11 @@ void append_qpack_integer(std::string& bytes, std::size_t value, unsigned prefix
 
 void append_quic_varint(std::string& bytes, std::uint64_t value) {
     std::array<std::byte, 8> encoded{};
-    const auto size = ruvia::encode_quic_varint(encoded, value).value();
-    bytes.append(ruvia::as_chars(ruvia::byte_view(encoded).first(size)));
+    const auto size = ruvia::encode_quic_varint(encoded, value);
+    if (!size) {
+        throw std::logic_error("invalid test QUIC variable-length integer");
+    }
+    bytes.append(ruvia::as_chars(ruvia::byte_view(encoded).first(*size)));
 }
 
 void append_http3_wire_frame(std::string& bytes, std::uint64_t type, std::string_view payload) {

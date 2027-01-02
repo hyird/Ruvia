@@ -427,6 +427,17 @@ TEST(Ruvia, db_query_result_cache_memory_cross_worker_atomic_snapshots) {
 }
 
 #ifdef RUVIA_ENABLE_REDIS
+TEST(Ruvia, db_query_result_cache_redis_rejects_out_of_prefix_scan_before_delete) {
+    using namespace ruvia;
+    const auto commands = redis_client_test::with_scripted_redis({"*2\r\n$1\r\n0\r\n*2\r\n$4\r\nk*:a\r\n$4\r\nkx:b\r\n", ":0\r\n"}, [](redis_client& ready) -> task<void> {
+        const auto store = make_redis_query_cache_store(ready.executor());
+        co_await expect_failure(store->clear_prefix("k*:"), backend_error_code::protocol_error);
+        co_await store->remove("missing");
+    });
+    ASSERT_EQ(commands.size(), 2U);
+    EXPECT_EQ(commands.back(), (std::vector<std::string>{"DEL", "missing"}));
+}
+
 TEST(Ruvia, db_query_result_cache_redis_rejects_invalid_delete_counts) {
     using namespace ruvia;
     (void)redis_client_test::with_scripted_redis({":-1\r\n", ":3\r\n", "*2\r\n$1\r\n0\r\n*1\r\n$3\r\nkey\r\n", ":2\r\n", ":0\r\n"}, [](redis_client& ready) -> task<void> {

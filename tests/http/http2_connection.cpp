@@ -65,8 +65,8 @@ TEST(Ruvia, http2_public_request_submission_refused_stream_and_status_contracts)
         auto client = ruvia::http2_connection::client();
         EXPECT_EQ(client.submit_request_head({.method_ = "", .authority_ = "example.test"}), tl::unexpected(ruvia::http_submit_status::invalid_message));
         EXPECT_EQ(client.submit_request_head({.method_ = "CONNECT", .protocol_ = "websocket", .authority_ = "example.test"}), tl::unexpected(ruvia::http_submit_status::peer_capability_unavailable));
-        EXPECT_EQ(client.submit_request_head({.authority_ = "example.test"}).value(), 1U);
-        EXPECT_EQ(client.submit_request_head({.method_ = "CONNECT", .authority_ = "example.test:443"}).value(), 3U);
+        EXPECT_EQ(require_http2(client.submit_request_head({.authority_ = "example.test"})), 1U);
+        EXPECT_EQ(require_http2(client.submit_request_head({.method_ = "CONNECT", .authority_ = "example.test:443"})), 3U);
         EXPECT_EQ(ruvia::http2_connection::server().submit_request_head({.authority_ = "example.test"}), tl::unexpected(ruvia::http_submit_status::invalid_state));
     }
     // 2. RFC 9113 §8.7: REFUSED_STREAM before response -> unprocessed; after response -> stream_closed.
@@ -627,7 +627,7 @@ TEST(Ruvia, http2_trailers_across_head_streaming_interleaved_and_rejected_connec
     // 3. Interleaved sibling stream keeps trailers isolated to stream 1.
     {
         auto client = prepared_client();
-        const auto sibling = client.submit_request_head({.authority_ = "example.test", .target_ = "/next"}).value();
+        const auto sibling = require_http2(client.submit_request_head({.authority_ = "example.test", .target_ = "/next"}));
         (void)ruvia::test::drain_output(client);
         auto wire = settings_frame();
         append_header_section(wire, 1, status_block("200", {{"content-length", "3"}, {"trailer", "Content-Digest, ETag"}}), false, false);
