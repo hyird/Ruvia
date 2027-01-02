@@ -314,6 +314,26 @@ TEST(Ruvia, http3_rejects_impossible_data_lengths_before_committing_either_head)
     EXPECT_EQ(head->field("content-length"), std::to_string(max_stream_size));
 }
 
+TEST(Ruvia, http3_data_length_budget_includes_interim_headers_after_delivery) {
+    const ruvia::http3_settings settings{.max_stream_output_bytes_ = 1};
+    http3_peers peers({.settings_ = settings}, {.settings_ = settings});
+    http3_event_log server, client;
+    ASSERT_TRUE(peers.send_request(0, get_request_head, true, server));
+    const ruvia::http_interim_response_head hints(ruvia::http_status::early_hints);
+    ASSERT_TRUE(peers.server_.submit_interim_response_head(0, hints));
+    ASSERT_TRUE(peers.to_client(client));
+
+    // Each DATA byte costs three wire bytes. Six bytes remain, enough for
+    // the minimum final HEADERS alone, but not for both field sections.
+    constexpr auto max_stream_size = (std::uint64_t{1} << 62) - 1;
+    ruvia::http_response response;
+    response.header("Content-Length", std::to_string((max_stream_size - 6) / 3));
+    EXPECT_TRUE(rejected_with(peers.server_.submit_streaming_response_head(0, std::move(response)), ruvia::http_response_head_error::invalid_message));
+    ASSERT_TRUE(submit_no_content_response(peers.server_, 0));
+    ASSERT_TRUE(peers.to_client(client));
+    EXPECT_TRUE(client.ended(0));
+}
+
 TEST(Ruvia, http3_data_length_budget_uses_the_best_representable_frame_size) {
     http3_peers peers({}, {.settings_ = {.max_stream_output_bytes_ = 64}});
     constexpr auto max_stream_size = (std::uint64_t{1} << 62) - 1;

@@ -971,22 +971,19 @@ template <typename... results_type>
 }
 
 template <typename result_type>
+[[nodiscard]] std::vector<redis_batch_slot_t<result_type>> decode_redis_batch_vector(std::span<redis_value> replies, const redis_batch_decoders& decoders) {
+    std::vector<redis_batch_slot_t<result_type>> results;
+    results.reserve(replies.size());
+    for (std::size_t index = 0; index < replies.size(); ++index) {
+        results.push_back(decode_redis_batch_slot<result_type>(decoders[index], std::move(replies[index])));
+    }
+    return results;
+}
+
+template <typename result_type>
 [[nodiscard]] task<std::vector<redis_batch_slot_t<result_type>>> map_redis_batch_vector(task<std::vector<redis_value>> batch_task, redis_batch_decoders decoders) {
-    using slot_type = redis_batch_slot_t<result_type>;
     auto replies = co_await std::move(batch_task);
-    if (replies.size() != decoders.size()) {
-        throw redis_error(backend_error_code::protocol_error, "redis batch reply count does not match queued commands");
-    }
-    if constexpr (std::is_same_v<slot_type, redis_value>) {
-        co_return replies;
-    } else {
-        std::vector<slot_type> results;
-        results.reserve(replies.size());
-        for (std::size_t index = 0; index < replies.size(); ++index) {
-            results.push_back(decode_redis_batch_slot<result_type>(decoders[index], std::move(replies[index])));
-        }
-        co_return results;
-    }
+    co_return decode_redis_batch_vector<result_type>(replies, decoders);
 }
 
 template <typename... results_type>
@@ -1007,24 +1004,11 @@ template <typename... results_type>
 
 template <typename result_type>
 [[nodiscard]] task<std::optional<std::vector<redis_batch_slot_t<result_type>>>> map_optional_redis_batch_vector(task<std::optional<std::vector<redis_value>>> batch_task, redis_batch_decoders decoders) {
-    using slot_type = redis_batch_slot_t<result_type>;
     auto replies = co_await std::move(batch_task);
     if (!replies) {
         co_return std::nullopt;
     }
-    if (replies->size() != decoders.size()) {
-        throw redis_error(backend_error_code::protocol_error, "redis batch reply count does not match queued commands");
-    }
-    if constexpr (std::is_same_v<slot_type, redis_value>) {
-        co_return std::move(*replies);
-    } else {
-        std::vector<slot_type> results;
-        results.reserve(replies->size());
-        for (std::size_t index = 0; index < replies->size(); ++index) {
-            results.push_back(decode_redis_batch_slot<result_type>(decoders[index], std::move((*replies)[index])));
-        }
-        co_return results;
-    }
+    co_return decode_redis_batch_vector<result_type>(*replies, decoders);
 }
 
 // Typed commands come from redis_command_set; exec() returns their raw replies,
@@ -1111,16 +1095,14 @@ public:
     template <typename result_type>
     [[nodiscard]] task<std::vector<redis_batch_slot_t<result_type>>> exec_each() && {
         using slot_type = redis_batch_slot_t<result_type>;
-        // A pipeline reads one reply per command. Only EXEC takes its reply
-        // count from a server-supplied array and needs the size check below.
-        if constexpr (mode == redis_batch_mode::pipeline && std::is_same_v<slot_type, redis_value>) {
+        // The pool reads exactly one reply per command or validates the
+        // EXEC array before releasing the connection. Raw slots need no mapper.
+        if constexpr (std::is_same_v<slot_type, redis_value>) {
             return std::move(*this).exec();
         } else {
             require_ready();
-            if constexpr (!std::is_same_v<slot_type, redis_value>) {
-                if (!decoders_.accepts(type_key<slot_type>())) {
-                    throw std::invalid_argument("redis batch command result type does not match exec_each");
-                }
+            if (!decoders_.accepts(type_key<slot_type>())) {
+                throw std::invalid_argument("redis batch command result type does not match exec_each");
             }
             auto batch = consume();
             return registration_.attach(detail::map_redis_batch_vector<result_type>(std::move(batch), std::move(decoders_)));
@@ -1287,17 +1269,19 @@ public:
     template <typename result_type>
     [[nodiscard]] task<std::optional<std::vector<redis_batch_slot_t<result_type>>>> exec_each() & RUVIA_LIFETIMEBOUND {
         using slot_type = redis_batch_slot_t<result_type>;
-        auto& session = require_session();
-        if constexpr (!std::is_same_v<slot_type, redis_value>) {
+        if constexpr (std::is_same_v<slot_type, redis_value>) {
+            return exec();
+        } else {
+            auto& session = require_session();
             if (!queue_.decoders_.accepts(type_key<slot_type>())) {
                 throw std::invalid_argument("redis watched transaction command result type does not match exec_each");
             }
+            auto commands = std::exchange(queue_.commands_, {});
+            auto decoders = std::exchange(queue_.decoders_, {});
+            settle();
+            auto raw_exec = detail::run_redis_watched_session_exec(session, std::move(commands));
+            return detail::watched_session_scope(session).attach(detail::map_optional_redis_batch_vector<result_type>(std::move(raw_exec), std::move(decoders)));
         }
-        auto commands = std::exchange(queue_.commands_, {});
-        auto decoders = std::exchange(queue_.decoders_, {});
-        settle();
-        auto raw_exec = detail::run_redis_watched_session_exec(session, std::move(commands));
-        return detail::watched_session_scope(session).attach(detail::map_optional_redis_batch_vector<result_type>(std::move(raw_exec), std::move(decoders)));
     }
 
     // Clears `queue()` and sends UNWATCH without committing. The enclosing

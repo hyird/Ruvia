@@ -66,8 +66,8 @@ template <typename engine_type, typename stream_type>
     if (!fields.prepare_response(response, plan.fields_, engine.outbound_field_limit(), generated_date)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
-    if constexpr (requires { engine.data_length_fits(plan.data_length(), fields.nv().size()); }) {
-        if (!engine.data_length_fits(plan.data_length(), fields.nv().size())) {
+    if constexpr (requires { engine.data_length_fits(plan.data_length(), fields.nv().size(), stream.response_wire_budget_); }) {
+        if (!engine.data_length_fits(plan.data_length(), fields.nv().size(), stream.response_wire_budget_)) {
             return tl::unexpected(http_response_head_error::invalid_message);
         }
     }

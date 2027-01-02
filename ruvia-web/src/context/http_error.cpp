@@ -159,10 +159,6 @@ struct classified_error final {
     }
 }
 
-[[nodiscard]] http_response make_classified_error_response(const classified_error& error) {
-    return detail::make_default_error_response(error.view());
-}
-
 }  // namespace
 
 std::string_view default_error_code(http_status_code status) noexcept {
@@ -235,7 +231,7 @@ http_response detail::make_route_not_found_response() {
 
 detail::default_exception_response detail::make_default_exception_response(const std::exception_ptr& exception) {
     const auto error = classify_exception(exception);
-    return {.response_ = make_classified_error_response(error), .unexpected_ = error.unexpected_};
+    return {.response_ = make_default_error_response(error.view()), .unexpected_ = error.unexpected_};
 }
 
 task<detail::error_handler_outcome> detail::invoke_error_handler_outcome(context& context_value, std::variant<http_error_view, std::exception_ptr> failure, http_error_handler_ref handler) {
@@ -274,7 +270,7 @@ task<detail::error_handler_outcome> detail::invoke_error_handler_outcome(context
             // exception. The fallback carries only the nested error's metadata.
             const auto nested_error = classify_exception(nested);
             if (!nested_error.unexpected_) {
-                co_return error_handler_outcome{.response_ = make_classified_error_response(nested_error), .handler_failed_ = true};
+                co_return error_handler_outcome{.response_ = make_default_error_response(nested_error.view()), .handler_failed_ = true};
             }
             report_unhandled_failure("error handler", nested);
             co_return error_handler_outcome{.response_ = make_default_error_response(http_error_view{.code_ = "error_handler_failed", .message_ = "error handler failed"}), .handler_failed_ = true};

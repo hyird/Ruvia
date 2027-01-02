@@ -1319,6 +1319,9 @@ TEST(Ruvia, external_body_accept_uses_access_specific_defaults) {
     EXPECT_EQ(media_quality({"message/*;mode=ascii"}, "message/external-body;access-type=ftp;name=x;site=example.org;mode=image"), 0);
     EXPECT_EQ(media_quality({"message/*;permission=read"}, "message/external-body;access-type=x-custom;permission=read-write"), 0);
     EXPECT_EQ(media_quality({"message/*;mode=ascii"}, "message/external-body;access-type=x-custom"), 0);
+    EXPECT_EQ(media_quality({"message/*;mode=Blue"}, "message/external-body;access-type=x-custom;mode=blue"), 0);
+    EXPECT_EQ(media_quality({"message/*;mode=Blue"}, "message/external-body;access-type=x-custom;mode=Blue"), 1000);
+    EXPECT_EQ(media_quality({"message/*;mode=IMAGE"}, "message/external-body;mode=image;access-type=ftp"), 1000);
     EXPECT_EQ(media_quality({"message/*;mode=ascii"}, "message/external-body"), 0);
     EXPECT_EQ(media_quality({"message/*;permission=read;PERMISSION=read"}, ftp), 0);
 }

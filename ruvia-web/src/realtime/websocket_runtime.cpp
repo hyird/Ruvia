@@ -958,6 +958,7 @@ task<void> websocket_runtime_core::flush_protocol_output_now() {
         }
         if (size != 0 || (!is_native && disposition == websocket_transport_disposition::end_transport)) {
             std::error_code ec;
+            std::size_t transferred = 0;
             if (is_native) {
                 // The server write_timeout_ bounds a native write stalled by a
                 // peer that stopped reading, whatever the reader's phase. An
@@ -970,6 +971,10 @@ task<void> websocket_runtime_core::flush_protocol_output_now() {
                     transport_.start_write_buffers(buffers, completion);
                 });
                 ec = write_result.code();
+                transferred = write_result.value();
+                if (!ec && transferred != size) {
+                    ec = std::make_error_code(std::errc::io_error);
+                }
             } else {
                 // Only this boundary maps the protocol disposition onto the
                 // multiplexed transport's stream end.
@@ -979,11 +984,17 @@ task<void> websocket_runtime_core::flush_protocol_output_now() {
                 } else {
                     ec = co_await transport_.write_bytes(plan.frame_text(), http_stream_end::keep_open);
                     if (!ec) {
+                        transferred = plan.frame_text().size();
                         ec = co_await transport_.write_bytes(plan.borrowed_payload_text(), end);
                     }
                 }
             }
             if (ec) {
+                // A failed composed write can still have sent a prefix. Account
+                // for it before the guard discards the rest of this frame.
+                if (transferred != 0 && protocol_.consume_output(transferred) == websocket_output_consume_status::out_of_range) {
+                    std::terminate();
+                }
                 guard.cause_ = websocket_termination::io_error;
                 if (protocol_.termination() == websocket_termination::timeout) {
                     throw std::system_error(std::make_error_code(std::errc::timed_out), "websocket write timed out");

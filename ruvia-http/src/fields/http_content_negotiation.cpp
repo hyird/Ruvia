@@ -30,7 +30,7 @@ namespace ruvia::detail {
 
 // RFC 9110 §8.3.1: value case depends on the media type. Negotiation
 // knows the offer; Vary can only use the type named by the range.
-bool http_media_type_parts::folds_parameter(std::string_view name) const noexcept {
+bool http_media_type_parts::folds_parameter(std::string_view name, std::string_view access_type) const noexcept {
     if (http_ascii_equals_ignore_case(name, "charset")) {
         return true;
     }
@@ -47,7 +47,9 @@ bool http_media_type_parts::folds_parameter(std::string_view name) const noexcep
         return http_ascii_equals_ignore_case(name, "method") || http_ascii_equals_ignore_case(name, "component");
     }
     if (equals("message", "external-body")) {
-        return http_ascii_equals_ignore_case(name, "access-type") || http_ascii_equals_ignore_case(name, "permission") || http_ascii_equals_ignore_case(name, "mode");
+        // RFC 2046 §§5.2.3.2–3: only these transfers define SITE and MODE.
+        return http_ascii_equals_ignore_case(name, "access-type") || http_ascii_equals_ignore_case(name, "permission") ||
+            ((http_ascii_equals_ignore_case(name, "mode") || http_ascii_equals_ignore_case(name, "site")) && http_external_transfer(access_type) != external_transfer::other);
     }
     return equals("application", "atom+xml") && http_ascii_equals_ignore_case(name, "type");
 }
@@ -374,10 +376,11 @@ struct http_media_type_parameters final {
     }
 
     [[nodiscard]] parameter_comparison comparison_for(std::string_view name, const http_media_type_parts& parts) const noexcept {
-        if (http_ascii_equals_ignore_case(name, "url") && parts.equals("message", "external-body") && parameter_is(value_for("access-type"), "url")) {
+        const auto access = parts.equals("message", "external-body") ? value_for("access-type") : std::string_view{};
+        if (http_ascii_equals_ignore_case(name, "url") && parameter_is(access, "url")) {
             return parameter_comparison::external_url;
         }
-        return parts.folds_parameter(name) ? parameter_comparison::ascii_insensitive : parameter_comparison::literal;
+        return parts.folds_parameter(name, access) ? parameter_comparison::ascii_insensitive : parameter_comparison::literal;
     }
 
     [[nodiscard]] bool contains(std::string_view name, std::string_view value, const http_media_type_parts& parts, std::uint64_t slots) const noexcept {
@@ -414,8 +417,6 @@ struct http_media_type_parameters final {
                     return false;
                 }
                 parameter_value = transfer == external_transfer::tftp ? "netascii" : "ascii";
-            } else if (http_ascii_equals_ignore_case(name, "site") && http_external_transfer(value_for("access-type")) != external_transfer::other) {
-                return parameter_is(parameter_value, value);
             }
         } else if (charset && parameter_value.empty() && (parts.equals("text", "calendar") || parts.equals("text", "csv") || parts.equals("text", "vcard"))) {
             parameter_value = "UTF-8";  // RFC 5545 §3.1.4, RFC 7111 §5.1 and RFC 6350 §3.1.

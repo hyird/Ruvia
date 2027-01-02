@@ -312,12 +312,9 @@ bool consume_flight_result(postgresql_pool& pool, std::size_t index, const postg
     results.returned_rows_ = true;
     verify_postgresql_tuple_oids(statements, flight, *result_value, results.column_drift_);
     if (shape == postgresql_result_shape::rows && output != nullptr && results.output_failure_ == nullptr) {
-        try {
+        store_db_output(*output, results.output_failure_, [&] {
             materialize_result_storage(*output, *result_value);
-        } catch (...) {
-            db_result_access::clear(*output);
-            results.output_failure_ = std::current_exception();
-        }
+        });
     }
     return false;
 }
@@ -628,12 +625,12 @@ task<std::vector<db_pipeline_result>> postgresql_driver::execute_pipeline(pool_t
                 verify_postgresql_tuple_oids(statements, ent.flight_, *res, ent.drift_);
                 if (ent.returns_rows_) {
                     if (!first_error.has_value() && first_non_db_error == nullptr) {
-                        try {
-                            auto rows = db_result_access::make_result();
+                        auto rows = db_result_access::make_result();
+                        store_db_output(rows, first_non_db_error, [&] {
                             materialize_result_storage(rows, *res);
+                        });
+                        if (!first_non_db_error) {
                             out.emplace_back(std::move(rows));
-                        } catch (...) {
-                            first_non_db_error = std::current_exception();
                         }
                     }
                 } else if (first_non_db_error == nullptr && !first_error.has_value()) {

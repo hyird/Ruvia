@@ -752,7 +752,12 @@ TEST(Ruvia, redis_transaction_nested_replies_queue_drain_and_watch_reuse_against
         EXPECT_TRUE(committed);
         EXPECT_EQ(co_await redis.get_del(key), std::string(64 * 1024, 'x') + std::string("\0end"sv));
 
-        EXPECT_TRUE((co_await peer.set(key, "peer")).applied());
+        const auto conflicted = co_await redis.in_watched_transaction(key, [&key, &peer](ruvia::redis_watch_session& tx) -> ruvia::task<void> {
+            tx.queue().set(key, "stale");
+            EXPECT_TRUE((co_await peer.set(key, "peer")).applied());
+            EXPECT_FALSE((co_await tx.exec_each<ruvia::redis_value>()).has_value());
+        });
+        EXPECT_FALSE(conflicted);
         const auto [skipped, cur, miss_v, stored, empty_v] = co_await redis.multi().set(key, "stale", {.condition_ = ruvia::redis_set_condition::if_absent}).get(key).get(marker).set(marker, "").get(marker).exec_as<ruvia::redis_set_result, opt_str, opt_str, ruvia::redis_set_result, opt_str>();
         EXPECT_TRUE(!skipped.applied() && cur == "peer" && !miss_v && stored.applied() && empty_v == "");
         EXPECT_TRUE((co_await peer.set(key, "next")).applied());

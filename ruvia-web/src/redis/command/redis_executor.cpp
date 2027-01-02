@@ -208,6 +208,16 @@ bool redis_batch_decoders::accepts(const void* result_type_key) const noexcept {
 
 namespace {
 
+void append_batch_command(redis_batch_wire& wire, redis_batch_decoders& decoders, redis_owned_command&& command, const redis_batch_decoder_entry& decoder) {
+    decoders.push_back(decoder);
+    try {
+        wire.append(std::move(command));
+    } catch (...) {
+        decoders.pop_back();
+        throw;
+    }
+}
+
 [[nodiscard]] bool is_redis_token(std::string_view value, std::string_view token) {
     return http_ascii_equals_ignore_case(value, token);
 }
@@ -820,13 +830,7 @@ redis_batch<mode>& redis_batch<mode>::command(argument_list<std::string_view> ar
 
 template <redis_batch_mode mode>
 redis_batch<mode>& redis_batch<mode>::append_owned(detail::redis_owned_command&& command, detail::redis_batch_decoder_entry decoder) {
-    decoders_.push_back(decoder);
-    try {
-        wire_.append(std::move(command));
-    } catch (...) {
-        decoders_.pop_back();
-        throw;
-    }
+    append_batch_command(wire_, decoders_, std::move(command), decoder);
     return *this;
 }
 
@@ -975,13 +979,7 @@ redis_watch_queue& redis_watch_queue::command(argument_list<std::string_view> ar
 }
 
 redis_watch_queue& redis_watch_queue::append_owned(detail::redis_owned_command&& command, detail::redis_batch_decoder_entry decoder) {
-    decoders_.push_back(decoder);
-    try {
-        commands_.append(std::move(command));
-    } catch (...) {
-        decoders_.pop_back();
-        throw;
-    }
+    detail::append_batch_command(commands_, decoders_, std::move(command), decoder);
     return *this;
 }
 

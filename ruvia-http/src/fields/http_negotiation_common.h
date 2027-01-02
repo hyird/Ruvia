@@ -23,7 +23,7 @@ struct http_media_type_parts final {
         return http_ascii_equals_ignore_case(type_, type) && http_ascii_equals_ignore_case(subtype_, subtype);
     }
 
-    [[nodiscard]] bool folds_parameter(std::string_view name) const noexcept;
+    [[nodiscard]] bool folds_parameter(std::string_view name, std::string_view access_type) const noexcept;
     [[nodiscard]] std::optional<message_count> count_parameter(std::string_view name) const noexcept;
 };
 

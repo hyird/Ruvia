@@ -144,8 +144,28 @@ tl::expected<void, http_response_head_error> http3_connection::impl::response_he
     return tl::unexpected(status == http3_transport_status::invalid_state && result != NGHTTP3_ERR_STREAM_NOT_FOUND ? http_response_head_error::invalid_state : http_response_head_error::closed);
 }
 
+namespace {
+
+// Even a fully indexed section needs a HEADERS type and length, two QPACK
+// prefix bytes and a byte per field (RFC 9114 §7.1, RFC 9204 §4.5).
+[[nodiscard]] std::uint64_t minimum_headers_size(std::size_t field_count) noexcept {
+    const auto section = 2 + field_count;
+    return 1 + quic_varint_size(section) + section;
+}
+
+}  // namespace
+
 tl::expected<void, http_response_head_error> http3_connection::impl::submit_interim_fields(stream_state& stream, std::span<const nghttp3_nv> fields) {
-    return response_head_result(nghttp3_conn_submit_info(connection_.get(), stream.id_, fields.data(), fields.size()));
+    // RFC 9114 §4.1: leave room for at least a final :status on this stream.
+    const auto minimum = minimum_headers_size(fields.size());
+    if (minimum + minimum_headers_size(1) > stream.response_wire_budget_) {
+        return tl::unexpected(http_response_head_error::invalid_message);
+    }
+    auto submitted = response_head_result(nghttp3_conn_submit_info(connection_.get(), stream.id_, fields.data(), fields.size()));
+    if (submitted) {
+        stream.response_wire_budget_ -= minimum;
+    }
+    return submitted;
 }
 
 tl::expected<void, http_response_head_error> http3_connection::impl::submit_response_fields(stream_state& stream, std::span<const nghttp3_nv> fields, http_stream_end end_stream) {
@@ -153,16 +173,17 @@ tl::expected<void, http_response_head_error> http3_connection::impl::submit_resp
     return response_head_result(nghttp3_conn_submit_response(connection_.get(), stream.id_, fields.data(), fields.size(), http_stream_ends(end_stream) ? nullptr : &reader));
 }
 
-bool http3_connection::impl::data_length_fits(std::optional<std::uint64_t> length, std::size_t field_count) const noexcept {
-    // RFC 9000 §19.8 limits the whole stream. Even a fully indexed section
-    // needs a HEADERS type and length, two QPACK prefix bytes and a byte
-    // per field (RFC 9114 §7.1, RFC 9204 §4.5).
-    const auto minimum_section = 2 + field_count;
-    const auto available = quic_varint_max - 1 - quic_varint_size(minimum_section) - minimum_section;
+bool http3_connection::impl::data_length_fits(std::optional<std::uint64_t> length, std::size_t field_count, std::uint64_t wire_budget) const noexcept {
+    // RFC 9000 §19.8 limits the whole sending direction, not each message.
+    const auto minimum = minimum_headers_size(field_count);
+    if (minimum > wire_budget) {
+        return false;
+    }
+    const auto available = wire_budget - minimum;
     if (!length || *length <= available / 3) {
         return true;  // Even one DATA frame per byte fits this lower bound.
     }
-    if (*length > available - 9) {
+    if (*length > available) {
         return false;
     }
     // A DATA payload must already be queued when nghttp3 writes its length.

@@ -968,17 +968,14 @@ void prepare_result_set_fetch(MYSQL& connection, cache_state& cache, MYSQL_STMT&
     }
     if (output != nullptr) {
         if (shape == mariadb_row_set_shape::single && run.result_.output_failure_ == nullptr && run.result_.command_failure_ == nullptr) {
-            try {
+            store_db_output(*output, run.result_.output_failure_, [&] {
                 auto& storage = db_result_access::storage(*output);
                 storage.column_names_.reserve(field_count);
                 for (std::size_t index = 0; index < field_count; ++index) {
                     storage.column_names_.emplace_back(column_name(connection.fields[index]));
                 }
                 db_result_access::finalize_columns(storage);
-            } catch (...) {
-                db_result_access::clear(*output);
-                run.result_.output_failure_ = std::current_exception();
-            }
+            });
         } else if (shape == mariadb_row_set_shape::extra) {
             db_result_access::clear(*output);
         }
@@ -1211,12 +1208,9 @@ int resume_mariadb_prepared(MYSQL& connection, mariadb_prepared_run& run, int re
                 const int fetched = run.fetched_;
                 if (fetched == 0 || fetched == MYSQL_DATA_TRUNCATED) {
                     if (run.result_.row_sets_ == mariadb_row_set_shape::single && output != nullptr && run.result_.output_failure_ == nullptr && run.result_.command_failure_ == nullptr) {
-                        try {
+                        store_db_output(*output, run.result_.output_failure_, [&] {
                             append_mariadb_stmt_row(cache, db_result_access::storage(*output), statement);
-                        } catch (...) {
-                            db_result_access::clear(*output);
-                            run.result_.output_failure_ = std::current_exception();
-                        }
+                        });
                     }
                     continue;
                 }

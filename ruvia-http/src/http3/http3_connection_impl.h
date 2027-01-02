@@ -180,6 +180,8 @@ public:
 
         const std::int64_t id_;
         std::uint64_t committed_unacked_{0};
+        // Interim HEADERS consume the response offset even after QUIC ACKs.
+        std::uint64_t response_wire_budget_{quic_varint_max};
         fin_ready_list::link fin_link_;
         body_output body_;
         detail::http3_frame_scanner output_scanner_;
@@ -437,7 +439,7 @@ public:
 
     using outbound_fields = detail::http_binary_field_section<nghttp3_nv, NGHTTP3_NV_FLAG_NEVER_INDEX, NGHTTP3_NV_FLAG_NO_COPY_NAME>;
 
-    [[nodiscard]] bool data_length_fits(std::optional<std::uint64_t> length, std::size_t field_count) const noexcept;
+    [[nodiscard]] bool data_length_fits(std::optional<std::uint64_t> length, std::size_t field_count, std::uint64_t wire_budget = quic_varint_max) const noexcept;
     [[nodiscard]] std::uint64_t outbound_field_limit() const noexcept;
     [[nodiscard]] http_submit_status submit_request_head(http_stream_id stream_id, const http_request_head_view& request, std::span<const http_header> offer = {});
     [[nodiscard]] tl::expected<stream_state*, http_response_head_error> response_submission_stream(http_stream_id stream_id) noexcept;

@@ -718,6 +718,26 @@ TEST(RuviaHttpPublicApi, vary_accept_folds_registered_parameters_only_for_their_
     }
 }
 
+TEST(RuviaHttpPublicApi, vary_external_body_scopes_site_and_mode_to_the_selected_transfer) {
+    const auto vary = ruvia::parse_http_vary("Accept");
+    const std::array split{http_header_view{"Accept", R"(text/plain, message/external-body;site=FILES.Example;mode=IMAGE;name="A)"}, http_header_view{"Accept", R"(B";access-type="Anon\-FTP")"}};
+    const std::array joined{http_header_view{"Accept", R"(text/plain, message/external-body;site=files.example;mode=image;name="A, B";access-type=anon-ftp)"}};
+    EXPECT_TRUE(ruvia::http_vary_requests_match(vary, split, joined));
+    EXPECT_EQ(ruvia::format_http_vary_cache_key(vary, split), ruvia::format_http_vary_cache_key(vary, joined));
+
+    for (const auto suffix : {"", ";access-type=x-custom", ";access-type=ftp;access-type=tftp", ", message/external-body;access-type=ftp"}) {
+        for (const auto name : {"mode", "site"}) {
+            const auto prefix = std::string("message/external-body;") + name + "=";
+            const auto upper = prefix + "Blue.example" + suffix;
+            const auto lower = prefix + "blue.example" + suffix;
+            const std::array a{http_header_view{"Accept", upper}};
+            const std::array b{http_header_view{"Accept", lower}};
+            EXPECT_FALSE(ruvia::http_vary_requests_match(vary, a, b)) << upper;
+            EXPECT_NE(ruvia::format_http_vary_cache_key(vary, a), ruvia::format_http_vary_cache_key(vary, b)) << upper;
+        }
+    }
+}
+
 TEST(RuviaHttpPublicApi, vary_preserves_spaced_accept_parameter_semantics) {
     const auto vary = ruvia::parse_http_vary("Accept");
     const std::array original{http_header_view{"Accept", "text/plain;Profile = \tBlue;Charset = UTF-8"}};

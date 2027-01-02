@@ -233,6 +233,40 @@ TEST(Ruvia, websocket_cancelled_read_preserves_the_peer_close_reply) {
     EXPECT_EQ(wire, std::string_view("\x88\x00", 2));
 }
 
+TEST(Ruvia, websocket_cancelled_write_counts_the_transmitted_frame_prefix) {
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::worker_attachment att(io);
+    auto [server, peer] = make_socket_pair(io);
+    server.set_option(asio::socket_base::send_buffer_size(16384));
+    peer.set_option(asio::socket_base::receive_buffer_size(65536));
+    auto serve = [](asio::ip::tcp::socket& socket, asio::ip::tcp::socket& receiver) -> ruvia::task<void> {
+        ruvia::native_duplex_byte_transport<asio::ip::tcp::socket> transport(socket);
+        ruvia::websocket_runtime session(transport.transport(), ruvia::worker_ref::current(), {});
+        auto ws = session.open();
+        ruvia::stop_source stop;
+        ruvia::task_group writes(ws.worker());
+        writes.spawn([](ruvia::websocket& connection, ruvia::stop_token token) -> ruvia::task<void> {
+            const auto result = co_await connection.binary(std::string(4 * 1024 * 1024, 'x'), {}, {.timeout_ = std::chrono::seconds(5), .stop_token_ = token});
+            EXPECT_TRUE(!result && result.error() == std::errc::operation_canceled);
+        }(ws, stop.token()));
+        // Read past a single Asio write step, then leave the rest blocked.
+        std::string prefix(128 * 1024, '\0');
+        const auto read = co_await ruvia::async_asio<std::size_t>([&receiver, &prefix](auto handler) {
+            asio::async_read(receiver, asio::buffer(prefix), std::move(handler));
+        });
+        stop.request_stop();
+        co_await writes.join();
+        EXPECT_FALSE(read.code()) << read.code();
+        EXPECT_EQ(ws.termination(), ruvia::websocket_termination::aborted);
+        EXPECT_GE(ws.bytes_sent(), 65536U);
+        EXPECT_LT(ws.bytes_sent(), 4U * 1024 * 1024);
+        const auto next = co_await ws.text("new");
+        EXPECT_TRUE(!next && next.error() == std::errc::not_connected);
+        co_await session.join();
+    };
+    ruvia::test::run_worker_tasks(att, serve(server, peer));
+}
+
 TEST(Ruvia, websocket_cancelled_final_fragment_cannot_absorb_the_next_message) {
     decltype(auto) io = ruvia::test::new_test_io_context();
     ruvia::worker_attachment att(io);

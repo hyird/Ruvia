@@ -2591,7 +2591,7 @@ RFC 9111 / RFC 9213 缓存相关字段的解析与改写原语：`Cache-Control`
 
 `Vary: Accept` 比较和生成缓存键时，只有明确写出 `text/plain` 的成员才对 `format`、`delsp` 的值忽略 ASCII 大小写（[RFC 3676 §4](https://www.rfc-editor.org/rfc/rfc3676.html#section-4)）。例如 `text/plain;format="Flowed"` 与 `text/plain;format=flowed` 等价，通配范围和其他媒体类型保留这两个参数值的大小写。
 
-`Vary: Accept` 也按明确指定的媒体类型忽略以下参数值的 ASCII 大小写：`text/calendar` 的 `method`、`component`，`text/markdown` 的 `variant`，`application/atom+xml` 的 `type`，`message/external-body` 的 `access-type`、`permission`、`mode`，以及 `multipart/related` 的 `type`、`multipart/signed` 和 `multipart/encrypted` 的 `protocol`、`multipart/report` 的 `report-type`。`boundary` 仍区分大小写。升级后，包含这些参数的旧缓存键可能无法命中。
+`Vary: Accept` 也按明确指定的媒体类型忽略以下参数值的 ASCII 大小写：`text/calendar` 的 `method`、`component`，`text/markdown` 的 `variant`，`application/atom+xml` 的 `type`，`message/external-body` 的 `access-type`、`permission`，以及 `multipart/related` 的 `type`、`multipart/signed` 和 `multipart/encrypted` 的 `protocol`、`multipart/report` 的 `report-type`。`boundary` 仍区分大小写。只有同一 `message/external-body` 范围唯一指定 `access-type=ftp`、`anon-ftp` 或 `tftp` 时，`site` 和 `mode` 才忽略 ASCII 大小写，参数顺序不限。升级时应清除旧的 `message/external-body` 缓存键。
 
 `Vary: Accept` 与媒体协商按相同的十进制数值比较 `message/partial` 的正整数 `number`、`total` 和 `message/external-body` 的非负整数 `size`。缓存键去掉这些值的前导零，零保留一位；不改变 `id`、通配媒体范围或其他类型的同名参数。含前导零的旧键可能不再命中。
 
@@ -3141,7 +3141,7 @@ Fail-Closed 默认语义：
 - 更具体的匹配覆盖较不具体的匹配，包括 `q=0` 排除；同等具体度取最高质量，与字段顺序无关。
 - `update_media_type(field, offered)`：`offered` 必须是合法媒体类型（不含通配），否则不更新。具体度依次为 `*/*` < `type/*` < `type/subtype`；同级时匹配的非 `q` 参数越多越具体。空参数槽不影响具体度与质量，非空参数即使位于 `q` 之后也约束候选类型。参数名大小写不敏感；`charset` 按 IANA 注册别名或 ASCII 大小写不敏感比较（支持合法的带引号别名）。其他参数值区分大小写，带引号值按解码后的字节比较。任一方的非空参数（含 `q`）超过 64 个时不匹配；非法 `q` 视为 `0`。
 - **`text/plain`**：候选表示未声明 `charset` 时按 `US-ASCII` 匹配（[RFC 6657 §4](https://www.rfc-editor.org/rfc/rfc6657.html#section-4)）。`format` 和 `delsp` 忽略 ASCII 大小写；缺省或未知 `format` 按 `fixed`。在 `text/*` 候选中，仅 `text/plain;format=flowed` 能满足 `delsp` 约束，此时缺省或未知值按 `no`（[RFC 3676 §4](https://www.rfc-editor.org/rfc/rfc3676.html#section-4)）。未声明 `format` 时，`format=fixed` 只作回退，不计入匹配参数数目；同级同数时优先采用直接匹配的权重。例如 `Accept: text/plain;q=0.7, text/plain;format=fixed;q=0.4` 对 `text/plain` 和 `text/plain;format=fixed` 分别给出 `0.7` 和 `0.4`。
-- **`message/external-body`**：`Accept` 匹配 `access-type`、`permission` 和 `mode` 时忽略 ASCII 大小写，文件名 `name` 仍区分大小写。实际 `Content-Type`（含 multipart 部件）须提供非空 `access-type` 和对应的非空定位参数：`ftp`、`anon-ftp`、`tftp` 要求 `name` 和 `site`，`local-file` 要求 `name`，`mail-server` 要求 `server`，`url` 要求 `url`。前三种访问方式的 `site` 须为完整 DNS 主机名，可带末尾根点，不接受裸简称或 IP 地址；`Accept` 匹配该主机名时忽略 ASCII 大小写。`Accept` 和 `Accept-Patch` 可只指定访问方式（[RFC 2046 §5.2.3](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.2.3)、[RFC 2017 §3](https://www.rfc-editor.org/rfc/rfc2017.html#section-3)）。
+- **`message/external-body`**：`Accept` 匹配 `access-type`、`permission` 时忽略 ASCII 大小写，文件名 `name` 仍区分大小写。实际 `Content-Type`（含 multipart 部件）须提供非空 `access-type` 和对应的非空定位参数：`ftp`、`anon-ftp`、`tftp` 要求 `name` 和 `site`，`local-file` 要求 `name`，`mail-server` 要求 `server`，`url` 要求 `url`。前三种访问方式的 `site` 须为完整 DNS 主机名，可带末尾根点，不接受裸简称或 IP 地址；仅这三种访问方式的 `site` 和 `mode` 在 `Accept` 匹配时忽略 ASCII 大小写。`Accept` 和 `Accept-Patch` 可只指定访问方式（[RFC 2046 §5.2.3](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.2.3)、[RFC 2017 §3](https://www.rfc-editor.org/rfc/rfc2017.html#section-3)）。
   - `mail-server` 的 `server` 解码后须为单个 `addr-spec`，如 `server="list@example.org"`，不接受显示名、尖括号或地址列表。生成 `Accept`、`Accept-Patch`、`Accept-Query` 时可省略 `server`，若同时指定访问方式和地址则执行相同校验（[RFC 2046 §5.2.3.5](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.2.3.5)）。
   - `Content-Type` 中可选的 `permission` 只接受 `read` 或 `read-write`。`ftp` 和 `anon-ftp` 的可选 `mode` 只接受 `ASCII`、`EBCDIC`、`IMAGE` 或 `LOCAL` 后接一位以上十进制数字；`tftp` 则只接受 `NETASCII`、`OCTET` 或 `MAIL`。这些值均忽略 ASCII 大小写，其他访问方式不套用 FTP 的 `mode` 规则。
   - `access-type=URL` 时，`url` 须带方案名和冒号，不接受相对路径、`mailto:`、非法 URI 字节或不完整的百分号编码。生成时用空格将长地址拆为每段不超过 40 字符的 URL-word；接收时允许更长的段，按 MIME 续段顺序还原。`Accept` 匹配时忽略双方 URL-word 间的空格和制表符，保留逗号及 `%20` 等编码字节。调用方仍须确认方案可用于取回指定类型的内容（[RFC 2017 §§2–3.1](https://www.rfc-editor.org/rfc/rfc2017.html#section-3.1)）。
@@ -4709,7 +4709,7 @@ nghttp3 在帧层识别的格式错误（伪首部缺失或非法、连接专属
 
 普通请求的 `:path` 与 [HTTP/2](#api-http2-connection-h) 规则一致：即使方案允许空路径，也须发送 `:path` 字段，且不能用相对路径。`ws` / `wss` 与 HTTP(S) 一样要求非空主机；WebSocket Extended CONNECT 则只使用 `http` / `https`。
 
-提交请求头或响应头时，若声明的正文加上 HEADERS、QPACK 前缀和输出预算所需的 DATA 分帧开销下界已超过 [QUIC 单流上限](https://www.rfc-editor.org/rfc/rfc9000.html#section-19.8) `2^62−1`，则在提交前拒绝。通过检查不保证后续任意分帧都能容纳。HEAD 响应的 `Content-Length` 描述对应 GET 的长度，不占用正文额度。
+提交请求头或响应头时，若声明的正文加上 HEADERS、QPACK 前缀和输出预算所需的 DATA 分帧开销下界已超过 [QUIC 单流上限](https://www.rfc-editor.org/rfc/rfc9000.html#section-19.8) `2^62−1`，则在提交前拒绝。同一响应流上先前提交的 `1xx` HEADERS 也占用偏移，收到 ACK 不会恢复额度。通过检查不保证后续任意分帧都能容纳。HEAD 响应的 `Content-Length` 描述对应 GET 的长度，不占用正文额度。
 
 | 成员 | 说明 |
 | --- | --- |

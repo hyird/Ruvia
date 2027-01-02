@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <string>
@@ -95,6 +96,21 @@ enum class db_pipeline_event : std::uint8_t {
     timed_out,
     cancelled,
 };
+
+// A conversion error can wait until the driver drains the exchange. An
+// allocation failure must escape immediately: a later server error or timeout
+// would otherwise replace it, and the connection still has unread results.
+template <typename materialize_type>
+void store_db_output(db_rows& output, std::exception_ptr& failure, materialize_type materialize) {
+    try {
+        materialize();
+    } catch (const std::bad_alloc&) {
+        throw;
+    } catch (...) {
+        db_result_access::clear(output);
+        failure = std::current_exception();
+    }
+}
 
 // How the head flight of a group ended, as the driver read it.
 struct db_pipeline_outcome final {

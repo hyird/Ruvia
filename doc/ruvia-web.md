@@ -1147,7 +1147,7 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 
 源码：[ruvia/context_dispatch.h](../ruvia-web/include/ruvia/context_dispatch.h)
 
-子请求的相对超时从任务启动起算，与父期限取早者。路由匹配前已取消或已超时的子请求不执行 `where` 谓词；已取消时抛 `std::system_error`（`asio::error::operation_aborted`），仅超时时返回 `503 handler_timeout`。结果保留重复首部顺序，右值 `take_body()` 移出正文而不改状态与首部。
+子请求在创建时保留父请求当时的绝对期限，即使到 SSE 提交后才启动也不会丢失。相对超时从任务启动起算，与该绝对期限取早者。路由匹配前已取消或已超时的子请求不执行 `where` 谓词；已取消时抛 `std::system_error`（`asio::error::operation_aborted`），仅超时时返回 `503 handler_timeout`。结果保留重复首部顺序，右值 `take_body()` 移出正文而不改状态与首部。
 
 <a id="api-request-state-h"></a>
 
@@ -1848,7 +1848,7 @@ ruvia::task<void> chat_controller::echo(ruvia::upgraded_context&, ruvia::websock
 - **单会话接收限额**：`max_message_bytes_` 只能收紧 `server_config::max_websocket_message_bytes_`；帧声明、分片累计与解压后增长都受限，超限发送 Close `1009`、记为 `message_too_large`。
 - **入站预算**：服务端读缓冲、分片重组与解压输出计入 `server_config::max_inbound_buffer_bytes_per_connection_` / `_per_worker_`。
 - **分片发送**：`begin_text()` / `begin_binary()` 返回 `websocket_message_writer`，适合按外部带宽预算发送大消息。`finish()` 消耗写入器；丢弃任务、取消或发送失败时中止会话，防止下一条消息被当成续帧（[RFC 6455 §5.4](https://www.rfc-editor.org/rfc/rfc6455.html#section-5.4)）。关闭握手开始或会话结束后，提交新帧返回 `std::errc::not_connected`，不计为发送成功。
-- **计数口径**：`bytes_received()` / `bytes_sent()` 为 RFC 6455 帧线上字节（帧头、掩码键、负载，`permessage-deflate` 后），不含 HTTP 升级握手与 HTTP/2、HTTP/3 承载帧。
+- **计数口径**：`bytes_received()` / `bytes_sent()` 为 RFC 6455 帧线上字节（帧头、掩码键、负载，`permessage-deflate` 后），不含 HTTP 升级握手与 HTTP/2、HTTP/3 承载帧。写入失败或取消时，`bytes_sent()` 仍计入底层已确认写出的部分，不计未发送的剩余字节。
 - 服务端会话在处理器退出后失效。移走后的源对象报告未连接，元数据为空、计数归零，`abort()` 无操作，取 Worker 或操作会话抛 `std::logic_error`。非空会话在其他 Worker 上调用 `noexcept` 观察器导致 `std::terminate()`。见[实时会话示例](../examples/realtime_tunnels.cpp)。
 
 #### 心跳、超时与消息限制

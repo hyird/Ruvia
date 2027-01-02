@@ -627,6 +627,8 @@ ruvia::task<void> run_deferred_subrequest(asio::io_context& io, const ruvia::wor
         static void routes(ruvia::routes& r) {
             r.get("/outer", &controller::outer);
             r.get("/inner", &controller::inner);
+            r.get("/events", &controller::events);
+            r.get("/deadline", &controller::deadline);
         }
 
     private:
@@ -637,12 +639,27 @@ ruvia::task<void> run_deferred_subrequest(asio::io_context& io, const ruvia::wor
         ruvia::task<ruvia::http_response> inner(ruvia::buffered_context& c) {
             co_return ruvia::response::text(c.worker_state<state>().label_);
         }
+        ruvia::http_response deadline(ruvia::buffered_context& c) {
+            return ruvia::response::text(c.worker_services().handler_deadline().deadline() ? "bounded" : "unbounded");
+        }
+        ruvia::task<void> events(ruvia::stream_context& c) {
+            auto pending = c.dispatch({.method_ = "GET", .target_ = "/deadline"});
+            if (auto writer = co_await c.response().stream_sse().commit()) {
+                const auto before = co_await std::move(pending);
+                const auto after = co_await c.dispatch({.method_ = "GET", .target_ = "/deadline"});
+                co_await writer->write({.data_ = before.body()});
+                co_await writer->write({.data_ = after.body()});
+            }
+        }
     };
     ruvia::router routes(loop);
     routes.bind_worker_state(probe).controller<controller>();
     routes.freeze();
     co_await with_h1_server(io, loop, {.request_stream_ = [&routes, &probe](ruvia::request_stream& s) -> ruvia::task<void> {
         co_await routes.dispatch(s);
+        if (s.request().path() == "/events") {
+            co_return;
+        }
         if (!probe.pending_) {
             ADD_FAILURE() << "missing subrequest";
             co_return;
@@ -650,10 +667,12 @@ ruvia::task<void> run_deferred_subrequest(asio::io_context& io, const ruvia::wor
         const auto child = co_await std::move(*probe.pending_);
         s.response().overrides().header("X-Child", child.body());
     }},
-        {}, [](ruvia::http_client& client, asio::ip::tcp::endpoint, ruvia::http_server&) -> ruvia::task<void> {
+        {.handler_timeout_ = 5s}, [](ruvia::http_client& client, asio::ip::tcp::endpoint, ruvia::http_server&) -> ruvia::task<void> {
         auto response = unwrap_client(co_await client.executor().get("/outer").send());
         EXPECT_EQ(response.header("X-Child"), "router-state");
         EXPECT_EQ(co_await read_response_text(response), "outer");
+        auto events = unwrap_client(co_await client.executor().get("/events").send());
+        EXPECT_EQ(co_await read_response_text(events), "data: bounded\n\ndata: unbounded\n\n");
     });
 }
 

@@ -483,23 +483,17 @@ mariadb_exec_summary mysql_text_execution(MYSQL& connection) noexcept {
 }
 
 void store_mysql_text_columns(db_rows& output, const MYSQL_FIELD* fields, std::size_t count, std::exception_ptr& failure) {
-    try {
+    store_db_output(output, failure, [&] {
         auto& storage = db_result_access::storage(output);
         populate_mysql_column_names(storage.column_names_, fields, count);
         db_result_access::finalize_columns(storage);
-    } catch (...) {
-        db_result_access::clear(output);
-        failure = std::current_exception();
-    }
+    });
 }
 
 void store_mysql_text_row(db_rows& output, const MYSQL_FIELD* fields, std::size_t count, MYSQL_ROW row, const unsigned long* lengths, std::exception_ptr& failure) {
-    try {
+    store_db_output(output, failure, [&] {
         append_mysql_text_row(db_result_access::storage(output), fields, count, row, lengths);
-    } catch (...) {
-        db_result_access::clear(output);
-        failure = std::current_exception();
-    }
+    });
 }
 
 // Streams an unbuffered text-protocol result set directly into `*output` (when

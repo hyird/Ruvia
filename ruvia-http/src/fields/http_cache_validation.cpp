@@ -245,7 +245,7 @@ public:
                 --weight_budget_;
             }
             if (field_name_ == "accept") {
-                if (media_.folds_parameter(name)) {
+                if (media_.folds_parameter(name, access_type_)) {
                     parameter_ = http_ascii_equals_ignore_case(name, "charset") ? parameter_kind::charset : parameter_kind::folded;
                 } else if (const auto count = media_.count_parameter(name)) {
                     parameter_ = parameter_kind::count;
@@ -385,6 +385,27 @@ private:
         const auto read_constraint = [&budget](std::string_view name, std::string_view& input) noexcept {
             return --budget > 0 && !http_ascii_equals_ignore_case(name, "q") && detail::consume_http_list_parameter_value(input);
         };
+        return visit_member_parameters(rest, read_constraint);
+    }
+
+    // Access-Type can follow SITE or MODE, even after a continued quoted
+    // parameter. Never infer transfer semantics from an ambiguous selector.
+    [[nodiscard]] std::string_view external_access_type(std::string_view rest) const noexcept {
+        std::string_view access;
+        const auto read = [&access](std::string_view name, std::string_view& input) noexcept {
+            if (!http_ascii_equals_ignore_case(name, "access-type")) {
+                return detail::consume_http_list_parameter_value(input);
+            }
+            if (!access.empty()) {
+                return false;
+            }
+            access = detail::consume_http_parameter_value(input);
+            return !access.empty();
+        };
+        return visit_member_parameters(rest, read) ? access : std::string_view{};
+    }
+
+    [[nodiscard]] bool visit_member_parameters(std::string_view rest, const auto& read_constraint) const noexcept {
         bool quoted = false;
         const auto valid_part = [&](std::string_view input) noexcept {
             const bool continued = quoted;
@@ -422,9 +443,11 @@ private:
         constexpr int media_limit = detail::max_media_parameters;
         const bool accept = field_name_ == "accept";
         if (accept) {
-            const auto token = http_trim_ows(member.substr(0, member.find_first_of(";,")));
+            const auto end = member.find_first_of(";,");
+            const auto token = http_trim_ows(member.substr(0, end));
             const auto slash = token.find('/');
             media_ = slash == std::string_view::npos ? detail::http_media_type_parts{} : detail::http_media_type_parts{token.substr(0, slash), token.substr(slash + 1)};
+            access_type_ = end != member.npos && member[end] == ';' && media_.equals("message", "external-body") ? external_access_type(member.substr(end)) : std::string_view{};
         }
         const int limit = accept ? media_limit : 1;
         weight_budget_ = member.starts_with(';') ? -1 : limit;
@@ -456,6 +479,7 @@ private:
     std::string_view pending_charset_;
     bool valid_{true};
     detail::http_media_type_parts media_{};
+    std::string_view access_type_;
     int weight_budget_{};
     quote_mode quote_{quote_mode::none};
     parameter_kind parameter_{parameter_kind::other};
