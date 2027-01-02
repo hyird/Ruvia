@@ -1034,6 +1034,11 @@ bool valid_http_media_type(std::string_view value, http_media_type_use use, std:
     if (parts.equals("text", "markdown")) {
         return nonempty(parameters.value_for("charset"));
     }
+    // RFC 6350 §§3.1, 10.1: a vCard cannot override UTF-8.
+    if (parts.equals("text", "vcard")) {
+        const auto charset = parameters.value_for("charset");
+        return charset.empty() || http_media_parameter_value_equals(charset, "utf-8", true);
+    }
     if (!http_ascii_equals_ignore_case(parts.type_, "message")) {
         return true;
     }

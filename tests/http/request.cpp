@@ -1372,6 +1372,16 @@ TEST(Ruvia, http_field_name_list_and_content_type_syntax) {
     EXPECT_FALSE(is_valid_http_content_type_field_value("text/calendar;method=REQUEST;Method=REPLY") || is_valid_http_content_type_field_value("text/plain;component=VEVENT;Component=VTODO"));
 }
 
+TEST(Ruvia, vcard_content_type_cannot_override_utf8) {
+    for (const auto type : {"text/vcard", "text/vcard;version=4.0;charset=UTF-8", R"(Text/VCard;Charset="Ut\F-8")"}) {
+        EXPECT_TRUE(is_valid_http_content_type_field_value(type)) << type;
+    }
+    for (const auto type : {"text/vcard;charset=us-ascii", R"(text/vcard;charset="")", R"(TEXT/VCARD;CHARSET="utf-16")"}) {
+        EXPECT_FALSE(is_valid_http_request_application_field("Content-Type", type)) << type;
+        EXPECT_FALSE(is_valid_http_response_field("Content-Type", type)) << type;
+    }
+}
+
 TEST(Ruvia, markdown_requires_charset_only_for_content_and_matches_variant_without_case) {
     constexpr std::string_view offered = "Text/Markdown;Charset=UTF-8;variant=CommonMark";
     EXPECT_TRUE(is_valid_http_content_type_field_value(offered));

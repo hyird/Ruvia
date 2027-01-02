@@ -494,7 +494,10 @@ TEST(Ruvia, multipart_subtype_parameters_are_checked_after_decoding) {
     };
     constexpr std::string_view markdown = "text/markdown; charset*1=8; charset*0*=us-ascii''UTF%2D";
     expect_both_parsers(wire(markdown), options, std::array{expected_part{"file", "data", std::nullopt, markdown}});
-    for (const auto type : {"text/markdown", R"(text/markdown; charset="")", "text/markdown; charset*1=utf-8"}) {
+    for (const std::string_view type : {"text/vcard", "Text/VCard; charset*1=8; CHARSET*0*=us-ascii''UtF%2D"}) {
+        expect_both_parsers(wire(type), options, std::array{expected_part{"file", "data", std::nullopt, type}});
+    }
+    for (const auto type : {"text/markdown", R"(text/markdown; charset="")", "text/markdown; charset*1=utf-8", "text/vcard; charset=ascii", R"(text/vcard; charset="")", "text/vcard; charset*1=utf-8", "text/vcard; charset*0=utf-; charset*1=16"}) {
         expect_both_fail(wire(type), options, http_status::bad_request, {}, "multipart_invalid_part_headers", true);
     }
     constexpr std::string_view escaped = R"(multipart/signed; boundary=b; protocol="application\/example"; micalg="a\, b")";

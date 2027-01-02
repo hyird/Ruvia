@@ -615,9 +615,16 @@ bool valid_mime_media_type(std::string_view value, const multipart_boundary& enc
         return encoding != mime_transfer_encoding::encoded && valid_nested_multipart(value, subtype, enclosing_boundary);
     }
     const bool text = http_ascii_equals_ignore_case(type, "text");
-    if (!opaque && text && is("markdown")) {
+    if (!opaque && text && (is("markdown") || is("vcard"))) {
         message_parameter charset;
-        return collect_mime_parameters(value, {{"charset", charset}}) && charset.complete();
+        if (!collect_mime_parameters(value, {{"charset", charset}})) {
+            return false;
+        }
+        // Markdown requires a charset; vCard permits only UTF-8 (RFC 6350 §3.1).
+        if (is("markdown")) {
+            return charset.complete();
+        }
+        return charset.seen_ == 0 || (charset.complete() && charset.begin_value().equals_lowercase("utf-8"));
     }
     const bool calendar = text && is("calendar");
     const bool valid = http_visit_mime_parameters(value, [](const mime_parameter&) noexcept {
