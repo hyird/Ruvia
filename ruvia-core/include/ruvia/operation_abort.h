@@ -69,7 +69,7 @@ public:
     optional_operation_link(const optional_operation_link&) = delete;
     optional_operation_link& operator=(const optional_operation_link&) = delete;
     optional_operation_link(optional_operation_link&&) noexcept = default;
-    optional_operation_link& operator=(optional_operation_link&&) noexcept = default;
+    optional_operation_link& operator=(optional_operation_link&& other) noexcept;
 
     [[nodiscard]] const operation_options& options() const& noexcept RUVIA_LIFETIMEBOUND {
         return link_ ? link_->options() : inline_options_;

@@ -744,6 +744,16 @@ TEST(Ruvia, move_only_function_and_function_ref_contracts) {
     };
     const ruvia::function_ref<int(move_counted) noexcept> view(consume);
     EXPECT_EQ(view(move_counted(4)), 41);
+    struct qualified_target final {
+        int value_;
+        int operator()() const volatile noexcept {
+            return value_;
+        }
+    };
+    volatile qualified_target target{42};
+    const read_ref qualified_view(target);
+    target.value_ = 17;
+    EXPECT_EQ(qualified_view(), 17);
     static_assert(!supports_from_function<ruvia::function_ref<int(int)>, static_cast<decltype(&double_value)>(nullptr)>);
     struct mutable_target final {
         int calls_{0};

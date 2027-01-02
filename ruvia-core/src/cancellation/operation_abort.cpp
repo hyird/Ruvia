@@ -3,6 +3,7 @@
 #include <chrono>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 
 #include "ruvia/failure_report.h"
 
@@ -17,6 +18,15 @@ optional_operation_link::optional_operation_link(const operation_options& option
     } else {
         inline_options_ = options;
     }
+}
+
+optional_operation_link& optional_operation_link::operator=(optional_operation_link&& other) noexcept {
+    // Retiring the old group may reenter assignment. Publish both parts
+    // before releasing either the group or the inline token.
+    optional_operation_link incoming(std::move(other));
+    link_.swap(incoming.link_);
+    std::swap(inline_options_, incoming.inline_options_);
+    return *this;
 }
 
 operation_abort_guard::operation_abort_guard(const worker_ref& worker_value, const operation_options& options, function_ref<void() noexcept> interrupt, const char* operation_name) :

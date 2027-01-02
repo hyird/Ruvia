@@ -6,6 +6,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -379,6 +380,9 @@ bool worker_dispatcher::enqueue_resume(std::coroutine_handle<> continuation) noe
     }
     bool post_wakeup = false;
     bool track_defer = false;
+    // The worker can be waiting for this very continuation. A foreign
+    // allocator must not join it while growing or retiring the resume ring.
+    std::optional<join_dependency<worker_dispatcher>> growth;
     std::vector<std::coroutine_handle<>> candidate;
     {
         std::unique_lock lock(mutex_);
@@ -397,6 +401,9 @@ bool worker_dispatcher::enqueue_resume(std::coroutine_handle<> continuation) noe
                 return false;
             }
             lock.unlock();
+            if (!growth && !running_on_worker()) {
+                growth.emplace(*this);
+            }
             try {
                 candidate.resize(next_capacity);
             } catch (const std::bad_alloc&) {

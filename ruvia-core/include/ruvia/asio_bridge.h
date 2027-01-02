@@ -397,7 +397,10 @@ public:
     using state_allocator_type = typename std::allocator_traits<handler_allocator_type>::template rebind_alloc<task_completion_state>;
     using state_allocator_traits_type = std::allocator_traits<state_allocator_type>;
 
-    static task_completion_state* create(task<t_type>&& task_value, handler_type&& handler_value) {
+    // Asio forwards plain completion tokens with their original value
+    // category. Copy lvalues directly into owned storage, move rvalues.
+    template <typename source_type>
+    static task_completion_state* create(task<t_type>&& task_value, source_type&& handler_value) {
         // A deferred token may initiate after a scoped cold task's scope closes.
         task_value.prepare_direct_start();
         // An associated allocator can retire the initiating operation itself.
@@ -406,7 +409,7 @@ public:
         state_allocator_type state_allocator(handler_allocator);
         auto* state_value = state_allocator_traits_type::allocate(state_allocator, 1);
         try {
-            state_allocator_traits_type::construct(state_allocator, state_value, std::move(admitted), std::forward<handler_type>(handler_value), std::move(handler_allocator));
+            state_allocator_traits_type::construct(state_allocator, state_value, std::move(admitted), std::forward<source_type>(handler_value), std::move(handler_allocator));
         } catch (...) {
             state_allocator_traits_type::deallocate(state_allocator, state_value, 1);
             throw;
@@ -414,9 +417,10 @@ public:
         return state_value;
     }
 
-    task_completion_state(task<t_type>&& task_value, handler_type&& handler_value, handler_allocator_type allocator_value) :
+    template <typename source_type>
+    task_completion_state(task<t_type>&& task_value, source_type&& handler_value, handler_allocator_type allocator_value) :
         task_(std::move(task_value)),
-        handler_(std::forward<handler_type>(handler_value)),
+        handler_(std::forward<source_type>(handler_value)),
         allocator_(std::move(allocator_value)),
         handler_work_(asio::get_associated_executor(handler_)) {}
 

@@ -193,7 +193,7 @@ public:
         requires function_ref_callable_target<signature_type, callable_type>
     constexpr function_ref(callable_type& callable RUVIA_LIFETIMEBOUND) noexcept :
         base_type(
-            const_cast<void*>(static_cast<const void*>(std::addressof(callable))),
+            const_cast<void*>(static_cast<const volatile void*>(std::addressof(callable))),
             detail::is_null_callable(callable) ? nullptr : &base_type::template invoke_callable<detail::function_object_t<signature_type, callable_type>>) {}
 
     template <typename callable_type>

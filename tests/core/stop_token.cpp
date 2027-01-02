@@ -831,6 +831,33 @@ TEST(Ruvia, asio_task_lifecycle_abandoned_failure_async_start_and_submit) {
         EXPECT_THROW(pool.join(), std::runtime_error);
     }
 
+    // A named handler is copied into the operation, not consumed or borrowed.
+    {
+        struct named_handler final {
+            using executor_type = asio::io_context::executor_type;
+            executor_type executor_;
+            std::shared_ptr<int> destination_;
+
+            executor_type get_executor() const noexcept {
+                return executor_;
+            }
+            void operator()(ruvia::task_completion_result<int>&& result) const {
+                ASSERT_EQ(result.index(), 0U);
+                *destination_ = std::get<0>(result);
+            }
+        };
+        asio::io_context io;
+        const auto delivered = std::make_shared<int>(0);
+        {
+            named_handler handler{io.get_executor(), delivered};
+            ruvia::async_start(answer_task(), handler);
+            EXPECT_EQ(handler.destination_, delivered);
+        }
+        EXPECT_EQ(*delivered, 0);
+        io.run();
+        EXPECT_EQ(*delivered, 7);
+    }
+
     // async_start uses associated executor & allocator and defers inline completions.
     {
         asio::io_context io;

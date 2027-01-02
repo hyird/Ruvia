@@ -745,6 +745,34 @@ TEST(RuviaDeathTest, foreign_wakeup_rejects_worker_join_during_publication) {
     ASSERT_EXIT(verify(), ::testing::ExitedWithCode(EXIT_SUCCESS), "");
 }
 
+TEST(RuviaDeathTest, foreign_resume_growth_rejects_reentrant_join) {
+    const auto verify = [] {
+        ruvia::test::arm_death_watchdog();
+        ruvia::worker_runtime runtime({.queue_capacity_ = 1});
+        const auto worker = runtime.worker();
+        // Keep the first wake pending so the next allocation grows the ring.
+        worker.defer_resume(std::noop_coroutine());
+        int rejected = 0;
+        const auto join = [&runtime, &rejected] {
+            try {
+                runtime.join();
+            } catch (const std::logic_error&) {
+                ++rejected;
+            }
+        };
+        before_allocation = join;
+        for (int i = 0; i < 128 && before_allocation; ++i) {
+            worker.defer_resume(std::noop_coroutine());
+        }
+        before_allocation = nullptr;
+        EXPECT_EQ(rejected, 1);
+        EXPECT_TRUE(worker.accepting());
+        runtime.join();
+        std::_Exit(::testing::Test::HasFailure() ? EXIT_FAILURE : EXIT_SUCCESS);
+    };
+    ASSERT_EXIT(verify(), ::testing::ExitedWithCode(EXIT_SUCCESS), "");
+}
+
 TEST(RuviaDeathTest, event_publication_rejects_join_of_a_later_waiting_worker) {
     const auto verify = [] {
         ruvia::test::arm_death_watchdog();
@@ -905,6 +933,25 @@ TEST(Ruvia, linked_options_keep_original_parents_and_deadline_during_allocation)
     };
     check.operator()<ruvia::linked_operation_options>();
     check.operator()<ruvia::optional_operation_link>();
+}
+
+TEST(Ruvia, linked_options_publish_replacement_before_retiring_old_group) {
+    ruvia::stop_source user, host, replacement;
+    ruvia::optional_operation_link link({.stop_token_ = user.token()}, host.token());
+    const auto incoming = user.token();
+    const auto last = replacement.token();
+    bool saw_incoming = false;
+    const auto replace = [&link, &incoming, &last, &saw_incoming] {
+        saw_incoming = link.options().stop_token_ == incoming;
+        link = ruvia::optional_operation_link({}, last);
+    };
+    before_deallocation = replace;
+    link = ruvia::optional_operation_link({}, incoming);
+    before_deallocation = nullptr;
+    EXPECT_TRUE(saw_incoming);
+    EXPECT_EQ(link.options().stop_token_, last);
+    replacement.request_stop();
+    EXPECT_TRUE(link.options().stop_token_.stop_requested());
 }
 
 TEST(Ruvia, sleep_cancelled_during_timer_growth_completes_before_handoff) {
