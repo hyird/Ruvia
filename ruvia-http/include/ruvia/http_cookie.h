@@ -223,6 +223,7 @@ private:
     friend class http_set_cookie_view;
     set_cookie_plan(borrowed_text name, borrowed_text value, const cookie_options& options, std::optional<std::chrono::sys_seconds> expires);
     void write_fields(char* output) const noexcept;
+    void emit_fields(auto& sink) const;
     std::array<char, 32> expires_buffer_{};
     std::string_view name_;
     std::string_view value_;

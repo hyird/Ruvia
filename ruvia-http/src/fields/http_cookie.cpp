@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <ctime>
+#include <initializer_list>
 #include <limits>
 #include <optional>
 #include <span>
@@ -142,54 +143,28 @@ set_cookie_plan::set_cookie_plan(borrowed_text name, borrowed_text value, const 
         max_age_value_ = static_cast<std::uint64_t>(options.max_age_->count());
     }
 
-    const auto add_size = [this](std::size_t amount) {
-        if (amount > (std::numeric_limits<std::size_t>::max)() - size_) {
-            throw std::length_error("Set-Cookie value is too large");
-        }
-        size_ += amount;
-    };
+    // Measure before scanning borrowed input: even an oversized view must
+    // fail without reading its bytes or wrapping the output length.
+    struct size_sink final {
+        std::size_t& size_;
 
-    // Compute the complete wire length before validating the borrowed views.
-    // This keeps a hostile oversized view from reaching a grammar scan and
-    // prevents the later uninitialized response-header write from receiving a
-    // wrapped length.
-    add_size(prefix_text_.size());
-    add_size(name_.size());
-    add_size(1);
-    add_size(value_.size());
-    if (!path_.empty()) {
-        add_size(std::string_view("; Path=").size());
-        add_size(path_.size());
-    }
-    if (!domain_.empty()) {
-        add_size(std::string_view("; Domain=").size());
-        add_size(domain_.size());
-    }
-    if (max_age_value_ != 0) {
-        add_size(std::string_view("; Max-Age=").size());
-        add_size(decimal_size(max_age_value_));
-    }
-    if (expires_size_ != 0) {
-        add_size(std::string_view("; Expires=").size());
-        add_size(expires_size_);
-    }
-    if (http_only_) {
-        add_size(std::string_view("; HttpOnly").size());
-    }
-    if (secure_) {
-        add_size(std::string_view("; Secure").size());
-    }
-    if (!same_site_text_.empty()) {
-        add_size(std::string_view("; SameSite=").size());
-        add_size(same_site_text_.size());
-    }
-    if (!priority_text_.empty()) {
-        add_size(std::string_view("; Priority=").size());
-        add_size(priority_text_.size());
-    }
-    if (partitioned_) {
-        add_size(std::string_view("; Partitioned").size());
-    }
+        void add(std::size_t amount) {
+            if (amount > (std::numeric_limits<std::size_t>::max)() - size_) {
+                throw std::length_error("Set-Cookie value is too large");
+            }
+            size_ += amount;
+        }
+
+        void append(std::string_view text) {
+            add(text.size());
+        }
+
+        void append_unsigned(std::uint64_t number) {
+            add(decimal_size(number));
+        }
+    };
+    size_sink sink{size_};
+    emit_fields(sink);
 
     if (!is_valid_http_header_name(name_)) {
         throw std::invalid_argument("invalid cookie name");
@@ -298,9 +273,13 @@ std::string_view set_cookie_plan::write(std::span<char> output) const {
 
 void set_cookie_plan::write_fields(char* cursor_value) const noexcept {
     detail::http_raw_wire_sink sink(cursor_value);
+    emit_fields(sink);
+}
+
+void set_cookie_plan::emit_fields(auto& sink) const {
     sink.append(prefix_text_);
     sink.append(name_);
-    sink.append('=');
+    sink.append("=");
     sink.append(value_);
     if (!path_.empty()) {
         sink.append("; Path=");
@@ -311,7 +290,6 @@ void set_cookie_plan::write_fields(char* cursor_value) const noexcept {
         sink.append(domain_);
     }
     if (max_age_value_ != 0) {
-        // The constructor sized this slice with decimal_size().
         sink.append("; Max-Age=");
         sink.append_unsigned(max_age_value_);
     }
@@ -374,11 +352,10 @@ bool is_valid_cookie_value(std::string_view value) noexcept {
 }
 
 std::optional<cookie_prefix> cookie_name_prefix(std::string_view name) noexcept {
-    if (http_ascii_starts_with_ignore_case(name, "__Host-")) {
-        return cookie_prefix::host;
-    }
-    if (http_ascii_starts_with_ignore_case(name, "__Secure-")) {
-        return cookie_prefix::secure;
+    for (const auto prefix : {cookie_prefix::host, cookie_prefix::secure}) {
+        if (http_ascii_starts_with_ignore_case(name, http_cookie_prefix_text(prefix))) {
+            return prefix;
+        }
     }
     return std::nullopt;
 }
@@ -406,14 +383,10 @@ std::string_view http_cookie_prefix_text(cookie_prefix prefix) noexcept {
 namespace {
 
 [[nodiscard]] std::optional<cookie_same_site> parse_cookie_same_site(std::string_view argument) noexcept {
-    if (http_ascii_equals_ignore_case(argument, "Strict")) {
-        return cookie_same_site::strict;
-    }
-    if (http_ascii_equals_ignore_case(argument, "Lax")) {
-        return cookie_same_site::lax;
-    }
-    if (http_ascii_equals_ignore_case(argument, "None")) {
-        return cookie_same_site::none;
+    for (const auto policy : {cookie_same_site::strict, cookie_same_site::lax, cookie_same_site::none}) {
+        if (http_ascii_equals_ignore_case(argument, detail::cookie_same_site_token(policy))) {
+            return policy;
+        }
     }
     return std::nullopt;
 }
