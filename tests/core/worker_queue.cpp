@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -759,6 +760,15 @@ TEST(Ruvia, move_only_function_and_function_ref_contracts) {
     EXPECT_EQ(&ruvia::function_ref<const int&(int&) noexcept>::from_function<&identity_ref>()(val), &val);
     const auto norm = ruvia::function_ref<void()>::from_raw(&val, nullptr);
     EXPECT_TRUE(norm == nullptr && norm.raw_target() == nullptr);
+
+    std::function<ruvia::move_only_function<void()>()> factory;
+    const ruvia::function_ref<ruvia::move_only_function<void()>()> empty_factory(factory);
+    EXPECT_THROW((void)ruvia::worker_ref{}.post_factory(empty_factory), std::invalid_argument);
+    void (*callback)() = nullptr;
+    auto borrowed = std::ref(callback);
+    const plain_ref empty_callback(borrowed);
+    EXPECT_EQ(empty_callback, plain_ref{});
+    EXPECT_THROW((void)ruvia::worker_ref{}.post(empty_callback), std::invalid_argument);
 
     struct heap_target final {
         std::array<int, 16> bias_;

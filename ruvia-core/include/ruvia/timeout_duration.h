@@ -23,20 +23,25 @@ concept duration_rep =
 
 namespace detail {
 
+struct tick_division final {
+    std::uintmax_t quotient_;
+    std::uintmax_t remainder_;
+};
+
 template <std::uintmax_t num, std::uintmax_t den>
-[[nodiscard]] constexpr std::uintmax_t checked_scale(std::uintmax_t magnitude, std::uintmax_t limit, bool round_up) noexcept {
+[[nodiscard]] constexpr tick_division divide_ticks(std::uintmax_t magnitude, std::uintmax_t limit) noexcept {
     const auto whole = magnitude / den;
     if (whole > limit / num) {
-        return limit;
+        return {limit, 0};
     }
     const auto integral = whole * num;
     std::uintmax_t fraction = 0;
+    std::uintmax_t residue = 0;
     if constexpr (den > 1) {
         const auto rem = magnitude % den;
         if constexpr (num == 1) {
-            fraction = (round_up && rem != 0) ? std::uintmax_t{1} : std::uintmax_t{0};
+            residue = rem;
         } else {
-            std::uintmax_t residue = 0;
             if (rem <= (std::numeric_limits<std::uintmax_t>::max)() / num) {
                 const auto product = rem * num;
                 fraction = product / den;
@@ -59,20 +64,43 @@ template <std::uintmax_t num, std::uintmax_t den>
                     }
                 }
             }
-            if (round_up && residue != 0) {
-                ++fraction;
-            }
         }
     }
-    return fraction >= limit - integral ? limit : integral + fraction;
+    return fraction >= limit - integral ? tick_division{limit, 0} : tick_division{integral + fraction, residue};
+}
+
+template <typename first, typename second>
+[[nodiscard]] constexpr std::uintmax_t checked_scale(std::uintmax_t magnitude, std::uintmax_t limit, bool round_up) noexcept {
+    constexpr auto maximum = (std::numeric_limits<std::intmax_t>::max)();
+    if constexpr (first::num <= maximum / second::num && first::den <= maximum / second::den) {
+        const auto [ticks, remainder] = divide_ticks<first::num * second::num, first::den * second::den>(magnitude, limit);
+        return ticks + (round_up && remainder != 0);
+    } else {
+        // The combined ratio cannot be represented. Apply a shrinking factor
+        // first, if any, so an overflowing intermediate implies saturation.
+        using left = std::conditional_t<(second::num < second::den), second, first>;
+        using right = std::conditional_t<(second::num < second::den), first, second>;
+        constexpr auto word_max = (std::numeric_limits<std::uintmax_t>::max)();
+        const auto [whole, fraction] = divide_ticks<left::num, left::den>(magnitude, word_max);
+        const auto [ticks, remainder] = divide_ticks<right::num, right::den>(whole, limit);
+        if (ticks == limit) {
+            return limit;
+        }
+        // (whole + fraction / left.den) * right.num / right.den.
+        // Both addends are below intmax_t::max(); round only the final residue.
+        const auto [extra, residue] = divide_ticks<right::num, left::den>(fraction, word_max);
+        const auto combined = remainder + extra;
+        const auto carry = combined / right::den + (round_up && (combined % right::den != 0 || residue != 0));
+        return carry >= limit - ticks ? limit : ticks + carry;
+    }
 }
 
 template <typename target_type, typename rep_type, typename period_type>
 [[nodiscard]] constexpr target_type saturating_tick_cast(std::chrono::duration<rep_type, period_type> value) noexcept {
     using target_rep = typename target_type::rep;
-    using scale = std::ratio_divide<period_type, typename target_type::period>;
-    constexpr auto num = static_cast<std::uintmax_t>(scale::num);
-    constexpr auto den = static_cast<std::uintmax_t>(scale::den);
+    using target_period = typename target_type::period;
+    using first = std::ratio<period_type::num, target_period::num>;
+    using second = std::ratio<target_period::den, period_type::den>;
 
     if constexpr (std::is_unsigned_v<target_rep> && !std::is_unsigned_v<rep_type>) {
         if (!(value.count() > 0)) {
@@ -81,7 +109,7 @@ template <typename target_type, typename rep_type, typename period_type>
     }
     const auto from_whole = [](std::uintmax_t magnitude, bool negative) noexcept -> target_type {
         const auto limit = negative ? std::uintmax_t{0} - static_cast<std::uintmax_t>((target_type::min)().count()) : static_cast<std::uintmax_t>((target_type::max)().count());
-        const auto ticks = checked_scale<num, den>(magnitude, limit, !negative);
+        const auto ticks = checked_scale<first, second>(magnitude, limit, !negative);
         if (ticks == limit) {
             return negative ? (target_type::min)() : (target_type::max)();
         }
@@ -113,8 +141,8 @@ template <typename target_type, typename rep_type, typename period_type>
                 return from_whole(whole, input < 0);
             }
         }
-        constexpr auto num_f = static_cast<long double>(num);
-        constexpr auto den_f = static_cast<long double>(den);
+        constexpr auto num_f = static_cast<long double>(first::num) * static_cast<long double>(second::num);
+        constexpr auto den_f = static_cast<long double>(first::den) * static_cast<long double>(second::den);
         if constexpr (num_f > 1.0L) {
             constexpr auto max_input = (std::numeric_limits<long double>::max)() / num_f;
             if (input >= max_input) {

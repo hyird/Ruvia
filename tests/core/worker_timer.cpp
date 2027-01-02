@@ -154,6 +154,22 @@ TEST(Ruvia, timer_duration_and_deadline_arithmetic) {
     EXPECT_EQ(ruvia::saturating_duration_cast(s_ovf::min()), ticks::min());
     EXPECT_EQ(ruvia::saturating_duration_cast(duration<std::uint64_t, p_ovf>::max()), ticks::max());
 
+    // The two periods fit separately, but their quotient differs from one
+    // by less than a floating-point ulp and cannot fit in std::ratio.
+    constexpr auto m = (std::numeric_limits<std::intmax_t>::max)();
+    using shorter = duration<std::int64_t, std::ratio<m, m - 1>>;
+    using longer = duration<std::int64_t, std::ratio<m - 1, m - 2>>;
+    static_assert(ruvia::saturating_duration_cast<longer>(shorter{3}).count() == 3);
+    static_assert(ruvia::saturating_duration_cast<longer>(shorter{-3}).count() == -2);
+    static_assert(ruvia::saturating_duration_cast<shorter>(longer{3}).count() == 4);
+    static_assert(ruvia::saturating_duration_cast<shorter>(longer{-3}).count() == -3);
+    static_assert(ruvia::saturating_duration_cast<shorter>(duration<double, longer::period>{3.0}).count() == 4);
+    using huge = duration<std::int64_t, std::ratio<m>>;
+    using tiny_period = duration<std::int64_t, std::ratio<1, m>>;
+    static_assert(ruvia::saturating_duration_cast<tiny_period>(huge{1}) == (tiny_period::max)());
+    static_assert(ruvia::saturating_duration_cast<tiny_period>(huge{-1}) == (tiny_period::min)());
+    static_assert(ruvia::saturating_duration_cast<huge>((tiny_period::max)()).count() == 1);
+
     // 3. Whole & C++20 constexpr floating durations, NaN/Inf, and denorm_min underflow.
     using p79 = std::ratio_multiply<ticks::period, std::ratio<7, 9>>;
     constexpr duration<double, p79> big_float{0x1p63};

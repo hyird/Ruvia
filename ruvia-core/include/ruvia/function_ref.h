@@ -194,7 +194,7 @@ public:
     constexpr function_ref(callable_type& callable RUVIA_LIFETIMEBOUND) noexcept :
         base_type(
             const_cast<void*>(static_cast<const void*>(std::addressof(callable))),
-            &base_type::template invoke_callable<detail::function_object_t<signature_type, callable_type>>) {}
+            detail::is_null_callable(callable) ? nullptr : &base_type::template invoke_callable<detail::function_object_t<signature_type, callable_type>>) {}
 
     template <typename callable_type>
         requires function_ref_non_borrowing_rvalue<callable_type>
